@@ -66,7 +66,7 @@ export default function YtVideoDownloaderPage() {
     const key = formatId || quality;
     setDownloadingKey(key);
 
-    // If direct external gateway URL (Cobalt / SaveFrom)
+    // If direct external gateway URL (SaveFrom / Y2Mate)
     if (directUrl && (directUrl.startsWith('https://') || directUrl.startsWith('http://')) && !directUrl.includes('localhost') && !directUrl.includes('onrender.com')) {
       window.open(directUrl, '_blank');
       setDownloadingKey(null);
@@ -231,23 +231,23 @@ export default function YtVideoDownloaderPage() {
           title: videoTitle,
           thumbnail: videoThumbnail,
           videoId: videoId,
-          video_url: `https://cobalt.tools/`,
+          video_url: `https://sfrom.net/https://www.youtube.com/watch?v=${videoId}`,
           audio_url: `https://sfrom.net/https://www.youtube.com/watch?v=${videoId}`,
           platform: 'YouTube (Direct Download Gateway)',
           formats: [
             {
-              format_id: 'cobalt',
-              format_note: 'Cobalt Direct HQ (Ad-Free & Unblocked in India)',
-              resolution: '1080p / 4K',
-              url: `https://cobalt.tools/`,
+              format_id: 'sfrom_1080',
+              format_note: 'SaveFrom Fast HD (MP4 Video + Audio)',
+              resolution: '1080p / 720p HD',
+              url: `https://sfrom.net/https://www.youtube.com/watch?v=${videoId}`,
               has_video: true,
               has_audio: true,
             },
             {
-              format_id: 'sfrom',
-              format_note: 'SaveFrom Fast Gateway (MP4 & MP3)',
-              resolution: '720p / HD',
-              url: `https://sfrom.net/https://www.youtube.com/watch?v=${videoId}`,
+              format_id: 'y2mate',
+              format_note: 'Y2Mate Direct Gateway (All Resolutions)',
+              resolution: 'Full HD / MP4',
+              url: `https://www.y2mate.com/youtube/${videoId}`,
               has_video: true,
               has_audio: true,
             },

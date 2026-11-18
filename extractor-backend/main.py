@@ -109,11 +109,19 @@ def extract_youtube_id(url: str) -> Optional[str]:
         return url.strip()
     return None
 
+def is_valid_cookie_content(content: str) -> bool:
+    """Checks if cookie content contains actual cookies for youtube/google, not just comment headers."""
+    if not content or len(content.strip()) < 50:
+        return False
+    lines = [line.strip() for line in content.splitlines() if line.strip() and not line.strip().startswith('#')]
+    has_target_domain = any(('youtube.com' in line or 'google.com' in line) for line in lines)
+    return has_target_domain and len(lines) >= 1
+
 def find_cookie_file() -> Optional[str]:
     """Find cookies file whether named cookies.txt, environment variable, or similar."""
     # 1. Environment variable YOUTUBE_COOKIES / COOKIE_CONTENT (raw text content)
     cookie_content = os.environ.get("YOUTUBE_COOKIES") or os.environ.get("COOKIE_CONTENT")
-    if cookie_content and len(cookie_content.strip()) > 20:
+    if cookie_content and is_valid_cookie_content(cookie_content):
         cpath = os.path.join(tempfile.gettempdir(), "render_youtube_cookies.txt")
         try:
             with open(cpath, "w", encoding="utf-8") as f:
@@ -125,7 +133,12 @@ def find_cookie_file() -> Optional[str]:
     # 2. File path from COOKIE_FILE env var
     env_file = os.environ.get("COOKIE_FILE")
     if env_file and os.path.exists(env_file):
-        return env_file
+        try:
+            with open(env_file, "r", encoding="utf-8", errors="ignore") as f:
+                if is_valid_cookie_content(f.read()):
+                    return env_file
+        except Exception:
+            pass
 
     candidates = [
         "cookies.txt",
@@ -135,12 +148,22 @@ def find_cookie_file() -> Optional[str]:
     ]
     for c in candidates:
         if os.path.exists(c):
-            return c
+            try:
+                with open(c, "r", encoding="utf-8", errors="ignore") as f:
+                    if is_valid_cookie_content(f.read()):
+                        return c
+            except Exception:
+                pass
 
     try:
         for f in os.listdir("."):
             if f.lower().endswith(".txt") and "cookie" in f.lower():
-                return f
+                try:
+                    with open(f, "r", encoding="utf-8", errors="ignore") as fc:
+                        if is_valid_cookie_content(fc.read()):
+                            return f
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -267,7 +290,7 @@ def download_media_with_ytdlp(video_id_or_url: str, quality: str = "1080p", form
     else:
         ydl_opts['extractor_args'] = {
             'youtube': {
-                'player_client': ['mweb', 'web_creator', 'tv_embedded'],
+                'player_client': ['android', 'ios', 'mweb'],
             }
         }
 
@@ -451,12 +474,15 @@ def fallback_youtube_invidious(video_id: str) -> Optional[ExtractResponse]:
 @app.get("/")
 def read_root():
     cookie_file = find_cookie_file()
+    raw_cookie_env = os.environ.get("YOUTUBE_COOKIES") or os.environ.get("COOKIE_CONTENT") or ""
+    has_empty_header = bool(raw_cookie_env and not cookie_file)
     return {
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.1.0",
+        "version": "2.2.0",
         "cookies_detected": bool(cookie_file),
+        "cookie_warning": "YOUTUBE_COOKIES contains only comment header lines. Please export cookies while viewing youtube.com." if has_empty_header else None,
         "mode": "Full-Speed Multi-Threaded Extraction & Download Engine with Smart Fallbacks"
     }
 
@@ -583,10 +609,9 @@ def download_media_stream(
             if url and "googlevideo.com" in url:
                 stream_url = url
             else:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Download failed: {err_str}"
-                )
+                gateway_url = f"https://sfrom.net/https://www.youtube.com/watch?v={clean_yt_id}"
+                logger.info(f"Fallback redirecting browser directly to Gateway: {gateway_url}")
+                return RedirectResponse(url=gateway_url, status_code=307)
 
     # Fallback for raw direct streams
     stream_url = url
@@ -656,7 +681,7 @@ def fast_download_to_disk(payload: FastDownloadRequest):
     else:
         ydl_opts['extractor_args'] = {
             'youtube': {
-                'player_client': ['mweb', 'web_creator', 'tv_embedded'],
+                'player_client': ['android', 'ios', 'mweb'],
             }
         }
 
@@ -714,7 +739,7 @@ def extract_media_url(payload: ExtractRequest):
     else:
         ydl_opts['extractor_args'] = {
             'youtube': {
-                'player_client': ['mweb', 'web_creator', 'tv_embedded'],
+                'player_client': ['android', 'ios', 'mweb'],
             }
         }
 
