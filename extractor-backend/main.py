@@ -258,16 +258,18 @@ def download_media_with_ytdlp(video_id_or_url: str, quality: str = "1080p", form
         'buffersize': 1024 * 1024,
         'http_chunk_size': 10485760,
         'retries': 3,
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['ios', 'android', 'tv'],
-            }
-        }
     }
 
     cookie_file = find_cookie_file()
     if cookie_file:
+        logger.info(f"Applying authenticated cookiefile to yt-dlp: {cookie_file}")
         ydl_opts['cookiefile'] = cookie_file
+    else:
+        ydl_opts['extractor_args'] = {
+            'youtube': {
+                'player_client': ['mweb', 'web_creator', 'tv_embedded'],
+            }
+        }
 
     if is_audio:
         ydl_opts['postprocessors'] = [{
@@ -646,12 +648,17 @@ def fast_download_to_disk(payload: FastDownloadRequest):
         'quiet': True,
         'no_warnings': True,
         'concurrent_fragment_downloads': 8,
-        'extractor_args': {
+    }
+
+    cookie_file = find_cookie_file()
+    if cookie_file:
+        ydl_opts['cookiefile'] = cookie_file
+    else:
+        ydl_opts['extractor_args'] = {
             'youtube': {
-                'player_client': ['ios', 'android', 'tv'],
+                'player_client': ['mweb', 'web_creator', 'tv_embedded'],
             }
         }
-    }
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -698,16 +705,18 @@ def extract_media_url(payload: ExtractRequest):
         'http_headers': {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
             'Accept-Language': 'en-US,en;q=0.9',
-        },
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['ios', 'android', 'tv'],
-            }
         }
     }
 
     if cookie_file:
+        logger.info(f"Applying authenticated cookiefile to metadata extraction: {cookie_file}")
         ydl_opts['cookiefile'] = cookie_file
+    else:
+        ydl_opts['extractor_args'] = {
+            'youtube': {
+                'player_client': ['mweb', 'web_creator', 'tv_embedded'],
+            }
+        }
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
