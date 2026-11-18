@@ -1,0 +1,78 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    @apply bg-slate-50 text-slate-900 dark:bg-[#0b0f19] dark:text-slate-100 antialiased;
+    min-height: 100vh;
+  }
+}
+
+@layer components {
+  /* Ultra-Clean Modern SaaS Tool Card */
+  .tool-card {
+    @apply bg-white dark:bg-[#111827] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-5
+           shadow-[0_1px_3px_rgba(0,0,0,0.05)] hover:shadow-[0_10px_25px_-5px_rgba(37,99,235,0.12)]
+           hover:border-blue-300 dark:hover:border-blue-500/40
+           transition-all duration-200 cursor-pointer flex flex-col justify-between;
+  }
+
+  /* Filter pill */
+  .filter-pill {
+    @apply px-4 py-2 rounded-xl text-xs font-semibold transition-all duration-150 border;
+  }
+  .filter-pill-active {
+    @apply bg-blue-600 text-white border-blue-600 shadow-sm shadow-blue-500/30;
+  }
+  .filter-pill-inactive {
+    @apply bg-white dark:bg-[#111827] text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800 
+           hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white;
+  }
+
+  /* Form Inputs */
+  .input-field {
+    @apply w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 
+           bg-white dark:bg-[#1e293b] text-slate-900 dark:text-white
+           focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600
+           placeholder-slate-400 dark:placeholder-slate-500 transition-all text-sm;
+  }
+
+  /* Buttons */
+  .btn-primary {
+    @apply px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl
+           transition-all duration-150 disabled:opacity-50 disabled:cursor-not-allowed
+           shadow-sm shadow-blue-500/25 active:scale-[0.98];
+  }
+
+  .btn-secondary {
+    @apply px-5 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 
+           text-slate-700 dark:text-slate-200 font-semibold rounded-xl
+           border border-slate-200 dark:border-slate-700 transition-all duration-150 active:scale-[0.98];
+  }
+
+  /* Calculation Results Card */
+  .result-card {
+    @apply bg-gradient-to-br from-blue-50/90 to-indigo-50/60 dark:from-blue-950/40 dark:to-indigo-950/20 
+           border border-blue-100 dark:border-blue-900/50 rounded-2xl p-6 shadow-sm;
+  }
+}
+
+/* Custom sleek scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  @apply bg-slate-200 dark:bg-slate-700 rounded-full;
+}
+::-webkit-scrollbar-thumb:hover {
+  @apply bg-slate-300 dark:bg-slate-600;
+}

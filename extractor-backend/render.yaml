@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: tooljinie-extractor-api
+    env: docker
+    rootDir: extractor-backend
+    dockerfilePath: Dockerfile
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /
