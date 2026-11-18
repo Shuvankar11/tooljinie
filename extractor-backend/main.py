@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.responses import StreamingResponse, FileResponse, RedirectResponse
 from pydantic import BaseModel
 from typing import Optional, List
 import yt_dlp
@@ -19,8 +19,8 @@ logger = logging.getLogger("extractor-backend")
 
 app = FastAPI(
     title="ToolJinie Media Extractor API",
-    description="Full-Speed Direct Media Extraction and Downloader engine using yt-dlp.",
-    version="2.0.0"
+    description="Full-Speed Direct Media Extraction and Downloader engine using yt-dlp with auto-fallbacks.",
+    version="2.1.0"
 )
 
 # Configure CORS to allow all origins
@@ -35,6 +35,12 @@ app.add_middleware(
 # Local Temporary Cache for Ultra-Fast Multi-Threaded Downloads
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "tooljinie_media_cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
+
+try:
+    import static_ffmpeg
+    static_ffmpeg.add_paths()
+except Exception:
+    pass
 
 def cleanup_cache(max_age_seconds: int = 3600):
     """Deletes temporary media files older than 1 hour to prevent disk clutter."""
@@ -103,12 +109,6 @@ def extract_youtube_id(url: str) -> Optional[str]:
         return url.strip()
     return None
 
-try:
-    import static_ffmpeg
-    static_ffmpeg.add_paths()
-except Exception:
-    pass
-
 def find_cookie_file() -> Optional[str]:
     """Find cookies file whether named cookies.txt, environment variable, or similar."""
     # 1. Environment variable YOUTUBE_COOKIES / COOKIE_CONTENT (raw text content)
@@ -144,6 +144,42 @@ def find_cookie_file() -> Optional[str]:
     except Exception:
         pass
 
+    return None
+
+def fetch_cobalt_stream(target_url: str, is_audio: bool = False) -> Optional[str]:
+    """Fallback fetch via Cobalt public API which bypasses datacenter blocks."""
+    cobalt_instances = [
+        "https://api.cobalt.tools",
+        "https://cobalt.api.scip.io",
+        "https://api.wuk.sh",
+        "https://cobalt-api.kwiatekm.tokyo"
+    ]
+    for c_api in cobalt_instances:
+        try:
+            payload = json.dumps({
+                "url": target_url,
+                "videoQuality": "1080",
+                "audioFormat": "mp3",
+                "downloadMode": "audio" if is_audio else "auto"
+            }).encode('utf-8')
+            req = urllib.request.Request(
+                c_api,
+                data=payload,
+                headers={
+                    'Accept': 'application/json',
+                    'Content-Type': 'application/json',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
+                }
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode('utf-8'))
+                    stream_url = data.get("url")
+                    if stream_url:
+                        return stream_url
+        except Exception as e:
+            logger.warning(f"Cobalt instance {c_api} failed: {e}")
+            continue
     return None
 
 def download_media_with_ytdlp(video_id_or_url: str, quality: str = "1080p", format_id: Optional[str] = None) -> dict:
@@ -218,11 +254,15 @@ def download_media_with_ytdlp(video_id_or_url: str, quality: str = "1080p", form
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        # Multi-threaded turbo downloading options (8 simultaneous connections)
         'concurrent_fragment_downloads': 8,
         'buffersize': 1024 * 1024,
-        'http_chunk_size': 10485760,  # 10MB chunking bypasses Google CDN throttling
+        'http_chunk_size': 10485760,
         'retries': 3,
+        'extractor_args': {
+            'youtube': {
+                'player_client': ['ios', 'android', 'tv'],
+            }
+        }
     }
 
     cookie_file = find_cookie_file()
@@ -266,24 +306,99 @@ def download_media_with_ytdlp(video_id_or_url: str, quality: str = "1080p", form
             "from_cache": False
         }
 
-def fallback_youtube_invidious(video_id: str) -> Optional[ExtractResponse]:
-    """Fallback resolver using public Invidious instances if YouTube blocks datacenter IP."""
-    instances = [
-        "https://inv.nadeko.net",
-        "https://invidious.privacydev.net",
-        "https://invidious.private.coffee",
-        "https://invidious.nerdvpn.de",
-        "https://vid.puffyan.us"
+def fallback_youtube_piped(video_id: str) -> Optional[ExtractResponse]:
+    """Fallback resolver using Piped API instances."""
+    piped_instances = [
+        "https://pipedapi.kavin.rocks",
+        "https://api.piped.privacydev.net",
+        "https://pipedapi.tokhmi.xyz",
+        "https://pipedapi.leptons.xyz",
+        "https://piped-api.garudalinux.org"
     ]
-
-    for instance in instances:
+    for instance in piped_instances:
         try:
-            api_url = f"{instance}/api/v1/videos/{video_id}"
-            logger.info(f"Attempting Invidious fallback via {api_url}")
+            api_url = f"{instance}/streams/{video_id}"
             req = urllib.request.Request(
                 api_url,
                 headers={
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+                    'Accept': 'application/json'
+                }
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode('utf-8'))
+                    title = data.get("title") or "YouTube Video"
+                    thumb = data.get("thumbnailUrl") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+                    duration = data.get("duration")
+
+                    formats: List[FormatInfo] = []
+                    for s in data.get("videoStreams") or []:
+                        s_url = s.get("url")
+                        quality = s.get("quality") or "HD"
+                        if s_url and not s.get("videoOnly", False):
+                            formats.append(
+                                FormatInfo(
+                                    format_id=s.get("format") or "prog",
+                                    format_note=f"{quality} (Video + Song)",
+                                    ext="mp4",
+                                    resolution=quality,
+                                    url=s_url,
+                                    download_url=f"/api/download?video_id={video_id}&quality={quality}&title={urllib.parse.quote(title)}&url={urllib.parse.quote(s_url)}",
+                                    has_video=True,
+                                    has_audio=True
+                                )
+                            )
+                    for a in data.get("audioStreams") or []:
+                        a_url = a.get("url")
+                        quality = a.get("quality") or "Audio"
+                        if a_url:
+                            formats.append(
+                                FormatInfo(
+                                    format_id="audio",
+                                    format_note=f"MP3 Audio ({quality})",
+                                    ext="mp3",
+                                    resolution=quality,
+                                    url=a_url,
+                                    download_url=f"/api/download?video_id={video_id}&quality=audio&title={urllib.parse.quote(title)}&url={urllib.parse.quote(a_url)}",
+                                    has_video=False,
+                                    has_audio=True
+                                )
+                            )
+                    if formats:
+                        return ExtractResponse(
+                            success=True,
+                            title=title,
+                            thumbnail=thumb,
+                            video_url=formats[0].url,
+                            download_url=formats[0].download_url,
+                            audio_url=formats[-1].url if formats else None,
+                            duration=duration,
+                            platform="YouTube (Piped Gateway)",
+                            videoId=video_id,
+                            formats=formats
+                        )
+        except Exception as e:
+            logger.warning(f"Piped instance {instance} failed: {e}")
+            continue
+    return None
+
+def fallback_youtube_invidious(video_id: str) -> Optional[ExtractResponse]:
+    """Fallback resolver using public Invidious instances."""
+    instances = [
+        "https://inv.nadeko.net",
+        "https://yewtu.be",
+        "https://invidious.drgns.space",
+        "https://iv.ggtyler.dev",
+        "https://invidious.projectsegfau.lt"
+    ]
+    for instance in instances:
+        try:
+            api_url = f"{instance}/api/v1/videos/{video_id}"
+            req = urllib.request.Request(
+                api_url,
+                headers={
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
                     'Accept': 'application/json'
                 }
             )
@@ -308,32 +423,12 @@ def fallback_youtube_invidious(video_id: str) -> Optional[ExtractResponse]:
                                     ext=f.get("container") or "mp4",
                                     resolution=quality,
                                     url=f_url,
-                                    download_url=f"/api/download?video_id={video_id}&quality={quality}&title={urllib.parse.quote(title)}",
+                                    download_url=f"/api/download?video_id={video_id}&quality={quality}&title={urllib.parse.quote(title)}&url={urllib.parse.quote(f_url)}",
                                     has_video=True,
                                     has_audio=True
                                 )
                             )
-
-                    for f in data.get("adaptiveFormats") or []:
-                        f_url = f.get("url")
-                        f_type = f.get("type") or ""
-                        if f_url and "video" in f_type:
-                            quality = f.get("qualityLabel") or f.get("resolution") or "HD"
-                            formats.append(
-                                FormatInfo(
-                                    format_id=str(f.get("itag") or "adapt"),
-                                    format_note=quality,
-                                    ext=f.get("container") or "mp4",
-                                    resolution=quality,
-                                    url=f_url,
-                                    download_url=f"/api/download?video_id={video_id}&quality={quality}&title={urllib.parse.quote(title)}",
-                                    has_video=True,
-                                    has_audio=False
-                                )
-                            )
-
                     if formats:
-                        logger.info(f"Invidious fallback succeeded with {len(formats)} formats")
                         return ExtractResponse(
                             success=True,
                             title=title,
@@ -342,13 +437,13 @@ def fallback_youtube_invidious(video_id: str) -> Optional[ExtractResponse]:
                             download_url=f"/api/download?video_id={video_id}&quality=1080p&title={urllib.parse.quote(title)}",
                             audio_url=None,
                             duration=duration,
-                            platform="YouTube (Direct CDN)",
+                            platform="YouTube (Invidious Gateway)",
+                            videoId=video_id,
                             formats=formats[:10]
                         )
         except Exception as e:
-            logger.warning(f"Invidious instance {instance} failed: {str(e)}")
+            logger.warning(f"Invidious instance {instance} failed: {e}")
             continue
-
     return None
 
 @app.get("/")
@@ -358,9 +453,9 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.0.0",
-        "cookies_detected": cookie_file if cookie_file else False,
-        "mode": "Full-Speed Multi-Threaded Extraction & Download Engine"
+        "version": "2.1.0",
+        "cookies_detected": bool(cookie_file),
+        "mode": "Full-Speed Multi-Threaded Extraction & Download Engine with Smart Fallbacks"
     }
 
 @app.post("/api/prepare-download")
@@ -368,14 +463,19 @@ def prepare_download(payload: PrepareDownloadRequest):
     """
     Downloads the video locally via multi-threaded yt-dlp at full line speed (20-50 MB/s),
     merges video + audio with FFmpeg, and returns a fast browser download URL.
+    Falls back to Cobalt Gateway automatically if datacenter IP challenge is met.
     """
     raw_url = payload.url.strip()
     if not raw_url:
         raise HTTPException(status_code=400, detail="URL is required.")
 
+    yt_id = extract_youtube_id(raw_url)
+    target_url = f"https://www.youtube.com/watch?v={yt_id}" if yt_id else raw_url
+    is_audio = "audio" in (payload.quality or "").lower() or (payload.format_id and "audio" in str(payload.format_id).lower())
+
     start_time = time.time()
     try:
-        result = download_media_with_ytdlp(raw_url, payload.quality or "1080p", payload.format_id)
+        result = download_media_with_ytdlp(target_url, payload.quality or "1080p", payload.format_id)
         elapsed = round(time.time() - start_time, 2)
         base_name = os.path.basename(result["file_path"])
         safe_title = re.sub(r'[\\/*?:"<>|]', "", payload.title or result.get("title") or "video").strip() or "video"
@@ -392,8 +492,28 @@ def prepare_download(payload: PrepareDownloadRequest):
             "message": f"Ready in {elapsed}s at full broadband speed!"
         }
     except Exception as e:
+        logger.warning(f"yt-dlp prepare download failed: {str(e)}. Attempting Cobalt fallback...")
+        cobalt_url = fetch_cobalt_stream(target_url, is_audio=is_audio)
+        if cobalt_url:
+            elapsed = round(time.time() - start_time, 2)
+            safe_title = re.sub(r'[\\/*?:"<>|]', "", payload.title or "video").strip() or "video"
+            ext = "mp3" if is_audio else "mp4"
+            return {
+                "success": True,
+                "title": safe_title,
+                "filename": f"{safe_title[:60]}.{ext}",
+                "size": 0,
+                "duration": elapsed,
+                "from_cache": False,
+                "download_url": cobalt_url,
+                "message": f"Ready via High-Speed Cloud Gateway in {elapsed}s!"
+            }
+
         logger.error(f"Prepare download error: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Download failed: {str(e)}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Download preparation failed: {str(e)}"
+        )
 
 @app.get("/api/get-cached-file")
 def get_cached_file(file: str, title: str = "video"):
@@ -425,7 +545,7 @@ def download_media_stream(
 ):
     """
     Direct browser download endpoint: downloads at full broadband speed with multi-threading
-    and serves directly to the browser with video and audio merged.
+    and serves directly to the browser. Automatically redirects to Cobalt Gateway if YouTube bot gate is met.
     """
     target = video_id or url
     if not target:
@@ -433,11 +553,14 @@ def download_media_stream(
 
     safe_name = re.sub(r'[\\/*?:"<>|]', "", title).strip() or "video"
 
-    # Check if target is a YouTube video or ID
     yt_id = extract_youtube_id(target) if not video_id else video_id
     if yt_id or "youtube.com" in target or "youtu.be" in target or len(target) == 11:
+        clean_yt_id = yt_id or extract_youtube_id(target) or target
+        full_yt_url = f"https://www.youtube.com/watch?v={clean_yt_id}"
+        is_audio = "audio" in (quality or "").lower() or (format_id and "audio" in str(format_id).lower())
+
         try:
-            result = download_media_with_ytdlp(yt_id or target, quality=quality or "1080p", format_id=format_id)
+            result = download_media_with_ytdlp(clean_yt_id, quality=quality or "1080p", format_id=format_id)
             media_type = "video/mp4" if result['ext'] == "mp4" else ("audio/mpeg" if result['ext'] == "mp3" else "application/octet-stream")
             return FileResponse(
                 path=result["file_path"],
@@ -445,9 +568,23 @@ def download_media_stream(
                 media_type=media_type
             )
         except Exception as e:
-            logger.error(f"Full-speed download failed: {str(e)}")
-            if not url or "googlevideo.com" not in url:
-                raise HTTPException(status_code=500, detail=f"Download failed: {str(e)}")
+            err_str = str(e)
+            logger.warning(f"Full-speed yt-dlp download failed: {err_str}. Trying Cobalt Gateway fallback...")
+
+            # Fallback 1: Cobalt Direct Stream Gateway (307 redirect directly to high-speed stream!)
+            cobalt_stream_url = fetch_cobalt_stream(full_yt_url, is_audio=is_audio)
+            if cobalt_stream_url:
+                logger.info(f"Cobalt fallback succeeded! Redirecting browser: {cobalt_stream_url}")
+                return RedirectResponse(url=cobalt_stream_url, status_code=307)
+
+            # Fallback 2: Direct URL stream if passed
+            if url and "googlevideo.com" in url:
+                stream_url = url
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Download failed: {err_str}"
+                )
 
     # Fallback for raw direct streams
     stream_url = url
@@ -509,6 +646,11 @@ def fast_download_to_disk(payload: FastDownloadRequest):
         'quiet': True,
         'no_warnings': True,
         'concurrent_fragment_downloads': 8,
+        'extractor_args': {
+            'youtube': {
+                'player_client': ['ios', 'android', 'tv'],
+            }
+        }
     }
 
     try:
@@ -556,6 +698,11 @@ def extract_media_url(payload: ExtractRequest):
         'http_headers': {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
             'Accept-Language': 'en-US,en;q=0.9',
+        },
+        'extractor_args': {
+            'youtube': {
+                'player_client': ['ios', 'android', 'tv'],
+            }
         }
     }
 
@@ -641,7 +788,6 @@ def extract_media_url(payload: ExtractRequest):
                     quality_label = f"{height}p"
                     q_slug = f"{height}p"
 
-                # Direct full-speed download endpoint (merges video + audio at full broadband speed)
                 dl_endpoint = f"/api/download?video_id={safe_video_id}&quality={q_slug}&format_id={fid}&title={urllib.parse.quote(title)}"
 
                 # 1. Complete Video + Song combined (Progressive MP4)
@@ -697,11 +843,10 @@ def extract_media_url(payload: ExtractRequest):
                             download_url=dl_endpoint,
                             filesize_approx=f.get('filesize') or f.get('filesize_approx'),
                             has_video=True,
-                            has_audio=True # We merge audio automatically during download!
+                            has_audio=True
                         )
                         video_only_formats.append((height, fmt_obj))
 
-            # Deduplicate by resolution height
             unique_video_formats = {}
             for height, fmt in combined_formats:
                 if height not in unique_video_formats:
@@ -716,7 +861,6 @@ def extract_media_url(payload: ExtractRequest):
                 for h in sorted(unique_video_formats.keys(), reverse=True)
             ]
 
-            # Best 2 audio formats
             audio_only_formats.sort(key=lambda x: x[0], reverse=True)
             sorted_audio = [item[1] for item in audio_only_formats[:2]]
 
@@ -752,16 +896,44 @@ def extract_media_url(payload: ExtractRequest):
 
         yt_id = extract_youtube_id(url)
         if yt_id:
-            logger.info(f"YouTube URL detected ({yt_id}). Attempting Invidious fallback resolver...")
-            fallback_res = fallback_youtube_invidious(yt_id)
-            if fallback_res:
-                return fallback_res
+            logger.info(f"YouTube URL detected ({yt_id}). Attempting Piped & Invidious fallbacks...")
+            piped_res = fallback_youtube_piped(yt_id)
+            if piped_res:
+                logger.info("Piped fallback succeeded!")
+                return piped_res
 
-        if "Sign in to confirm you're not a bot" in err_msg:
-            raise HTTPException(
-                status_code=400,
-                detail="YouTube Anti-Bot Block: Datacenter IP blocked. Please upload 'cookies.txt' to the KataBump server files."
-            )
+            invidious_res = fallback_youtube_invidious(yt_id)
+            if invidious_res:
+                logger.info("Invidious fallback succeeded!")
+                return invidious_res
+
+            cobalt_url = fetch_cobalt_stream(target_url)
+            if cobalt_url:
+                logger.info("Cobalt fallback stream extracted successfully!")
+                return ExtractResponse(
+                    success=True,
+                    title="YouTube Video",
+                    thumbnail=f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg",
+                    video_url=cobalt_url,
+                    download_url=f"/api/download?video_id={yt_id}&quality=1080p&title=YouTube%20Video",
+                    audio_url=None,
+                    duration=None,
+                    platform="YouTube (Cobalt Gateway)",
+                    videoId=yt_id,
+                    formats=[
+                        FormatInfo(
+                            format_id="cobalt_1080",
+                            format_note="1080p Full HD (Video + Song)",
+                            ext="mp4",
+                            resolution="1080p",
+                            url=cobalt_url,
+                            download_url=f"/api/download?video_id={yt_id}&quality=1080p&title=YouTube%20Video",
+                            has_video=True,
+                            has_audio=True
+                        )
+                    ]
+                )
+
         raise HTTPException(status_code=400, detail=f"Failed to extract URL: {err_msg}")
 
     except Exception as e:

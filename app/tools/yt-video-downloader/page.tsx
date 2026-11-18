@@ -81,11 +81,14 @@ export default function YtVideoDownloaderPage() {
       if (res.ok) {
         const data = await res.json();
         if (data.download_url) {
-          setDownloadStatusMsg(`✓ Ready in ${data.duration}s at full broadband speed! Browser download started.`);
+          setDownloadStatusMsg(`✓ Ready in ${data.duration}s! Browser download started.`);
           // Trigger Chrome download bar immediately!
           const link = document.createElement('a');
-          link.href = `${apiBase}${data.download_url}`;
+          link.href = data.download_url.startsWith('http')
+            ? data.download_url
+            : `${apiBase}${data.download_url}`;
           link.download = data.filename || `${extractedData?.title || 'video'}.mp4`;
+          link.target = '_blank';
           document.body.appendChild(link);
           link.click();
           link.remove();
@@ -94,15 +97,29 @@ export default function YtVideoDownloaderPage() {
         }
       }
 
-      // Fallback: direct GET endpoint
+      // Fallback: direct GET endpoint via anchor download
       const safeId = extractedData?.videoId || '';
       const fallbackUrl = `${apiBase}/api/download?video_id=${safeId}&quality=${quality}&format_id=${formatId || ''}&title=${encodeURIComponent(extractedData?.title || 'video')}`;
-      window.location.href = fallbackUrl;
+      const fLink = document.createElement('a');
+      fLink.href = fallbackUrl;
+      fLink.download = `${extractedData?.title || 'video'}.mp4`;
+      fLink.target = '_blank';
+      document.body.appendChild(fLink);
+      fLink.click();
+      fLink.remove();
+      setDownloadStatusMsg(`✓ Direct stream connection initiated! Check your download bar.`);
+      setTimeout(() => setDownloadStatusMsg(null), 6000);
     } catch (err: any) {
       console.warn('Prepare failed, triggering direct stream download:', err);
       const safeId = extractedData?.videoId || '';
       const fallbackUrl = `${apiBase}/api/download?video_id=${safeId}&quality=${quality}&format_id=${formatId || ''}&title=${encodeURIComponent(extractedData?.title || 'video')}`;
-      window.location.href = fallbackUrl;
+      const fLink = document.createElement('a');
+      fLink.href = fallbackUrl;
+      fLink.download = `${extractedData?.title || 'video'}.mp4`;
+      fLink.target = '_blank';
+      document.body.appendChild(fLink);
+      fLink.click();
+      fLink.remove();
     } finally {
       setTimeout(() => setDownloadingKey(null), 1500);
     }
