@@ -53,7 +53,7 @@ export default function YtVideoDownloaderPage() {
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [downloadStatusMsg, setDownloadStatusMsg] = useState<string | null>(null);
   const [backendUrl, setBackendUrl] = useState<string>(
-    process.env.NEXT_PUBLIC_EXTRACTOR_URL || 'http://localhost:8000/api/extract'
+    process.env.NEXT_PUBLIC_EXTRACTOR_URL || 'https://tooljinie-backend.onrender.com/api/extract'
   );
   const apiBase = backendUrl.replace(/\/api\/extract\/?$/, '');
 
