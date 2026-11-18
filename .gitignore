@@ -39,5 +39,3 @@ __pycache__/
 env/
 venv/
 *.log
-cookies.txt
-*cookies*.txt

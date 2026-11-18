@@ -109,6 +109,58 @@ def extract_youtube_id(url: str) -> Optional[str]:
         return url.strip()
     return None
 
+def normalize_netscape_cookies(raw_content: str) -> str:
+    """
+    Normalizes cookie text into strict Netscape HTTP Cookie format:
+    domain <tab> include_subdomains <tab> path <tab> secure <tab> expiry <tab> name <tab> value
+    Handles spaces-instead-of-tabs and unwraps accidentally wrapped long lines from textareas.
+    """
+    if not raw_content:
+        return ""
+
+    out_lines = [
+        "# Netscape HTTP Cookie File",
+        "# https://curl.haxx.se/rfc/cookie_spec.html",
+        "# This is a generated file! Do not edit.",
+        ""
+    ]
+
+    raw_lines = raw_content.splitlines()
+    stitched_lines = []
+
+    for line in raw_lines:
+        line_str = line.strip()
+        if not line_str or line_str.startswith("#"):
+            continue
+        if line_str.lower().startswith("domain") or line_str.lower().startswith("table"):
+            continue
+        if "buy developer a coffee" in line_str.lower():
+            continue
+
+        # Check if line starts with a domain name (.youtube.com, youtube.com, etc.)
+        if re.match(r'^\.?([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}', line_str):
+            stitched_lines.append(line_str)
+        elif stitched_lines:
+            # Wrapped continuation of previous line!
+            stitched_lines[-1] += line_str
+
+    for sline in stitched_lines:
+        parts = sline.split('\t')
+        if len(parts) < 7:
+            parts = re.split(r'\s+', sline, maxsplit=6)
+
+        if len(parts) >= 7:
+            domain = parts[0].strip()
+            subdomains = "TRUE" if parts[1].strip().upper() in ["TRUE", "YES", "1"] else "FALSE"
+            path = parts[2].strip() or "/"
+            secure = "TRUE" if parts[3].strip().upper() in ["TRUE", "YES", "1"] else "FALSE"
+            expiry = parts[4].strip()
+            name = parts[5].strip()
+            value = parts[6].strip()
+            out_lines.append(f"{domain}\t{subdomains}\t{path}\t{secure}\t{expiry}\t{name}\t{value}")
+
+    return "\n".join(out_lines) + "\n"
+
 def is_valid_cookie_content(content: str) -> bool:
     """Checks if cookie content contains actual cookies for youtube/google, not just comment headers."""
     if not content or len(content.strip()) < 50:
@@ -124,8 +176,10 @@ def find_cookie_file() -> Optional[str]:
     if cookie_content and is_valid_cookie_content(cookie_content):
         cpath = os.path.join(tempfile.gettempdir(), "render_youtube_cookies.txt")
         try:
+            normalized = normalize_netscape_cookies(cookie_content)
             with open(cpath, "w", encoding="utf-8") as f:
-                f.write(cookie_content.strip())
+                f.write(normalized)
+            logger.info("Successfully normalized and saved Netscape cookies from environment variable.")
             return cpath
         except Exception as e:
             logger.warning(f"Failed to write YOUTUBE_COOKIES env var to file: {e}")
@@ -135,13 +189,19 @@ def find_cookie_file() -> Optional[str]:
     if env_file and os.path.exists(env_file):
         try:
             with open(env_file, "r", encoding="utf-8", errors="ignore") as f:
-                if is_valid_cookie_content(f.read()):
-                    return env_file
+                content = f.read()
+                if is_valid_cookie_content(content):
+                    cpath = os.path.join(tempfile.gettempdir(), "render_env_cookies.txt")
+                    with open(cpath, "w", encoding="utf-8") as out_f:
+                        out_f.write(normalize_netscape_cookies(content))
+                    return cpath
         except Exception:
             pass
 
     candidates = [
         "cookies.txt",
+        "extractor-backend/cookies.txt",
+        "/etc/secrets/cookies.txt",
         "www.youtube.com_cookies.txt",
         "youtube.com_cookies.txt",
         "youtube_cookies.txt",
@@ -150,8 +210,13 @@ def find_cookie_file() -> Optional[str]:
         if os.path.exists(c):
             try:
                 with open(c, "r", encoding="utf-8", errors="ignore") as f:
-                    if is_valid_cookie_content(f.read()):
-                        return c
+                    content = f.read()
+                    if is_valid_cookie_content(content):
+                        cpath = os.path.join(tempfile.gettempdir(), "clean_candidate_cookies.txt")
+                        with open(cpath, "w", encoding="utf-8") as out_f:
+                            out_f.write(normalize_netscape_cookies(content))
+                        logger.info(f"Loaded and normalized valid cookies from candidate file: {c}")
+                        return cpath
             except Exception:
                 pass
 
@@ -160,8 +225,12 @@ def find_cookie_file() -> Optional[str]:
             if f.lower().endswith(".txt") and "cookie" in f.lower():
                 try:
                     with open(f, "r", encoding="utf-8", errors="ignore") as fc:
-                        if is_valid_cookie_content(fc.read()):
-                            return f
+                        content = fc.read()
+                        if is_valid_cookie_content(content):
+                            cpath = os.path.join(tempfile.gettempdir(), "clean_found_cookies.txt")
+                            with open(cpath, "w", encoding="utf-8") as out_f:
+                                out_f.write(normalize_netscape_cookies(content))
+                            return cpath
                 except Exception:
                     pass
     except Exception:
