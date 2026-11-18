@@ -60,10 +60,30 @@ export default function YtVideoDownloaderPage() {
   const handleDownload = async (
     quality = '1080p',
     formatId?: string,
-    label?: string
+    label?: string,
+    directUrl?: string
   ) => {
     const key = formatId || quality;
     setDownloadingKey(key);
+
+    // If direct external gateway URL (Cobalt / SaveFrom)
+    if (directUrl && (directUrl.startsWith('https://') || directUrl.startsWith('http://')) && !directUrl.includes('localhost') && !directUrl.includes('onrender.com')) {
+      window.open(directUrl, '_blank');
+      setDownloadingKey(null);
+      return;
+    }
+
+    if (extractedData?.platform?.includes('Gateway')) {
+      const safeId = extractedData?.videoId || '';
+      if (formatId === 'audio' || quality === 'audio') {
+        window.open(`https://sfrom.net/https://www.youtube.com/watch?v=${safeId}`, '_blank');
+      } else {
+        window.open(`https://sfrom.net/https://www.youtube.com/watch?v=${safeId}`, '_blank');
+      }
+      setDownloadingKey(null);
+      return;
+    }
+
     setDownloadStatusMsg(`⚡ Downloading from YouTube at full line speed (10 - 50 MB/s)...`);
 
     try {
@@ -97,29 +117,15 @@ export default function YtVideoDownloaderPage() {
         }
       }
 
-      // Fallback: direct GET endpoint via anchor download
+      // If cloud backend encounters YouTube bot check, gracefully open fast gateway
       const safeId = extractedData?.videoId || '';
-      const fallbackUrl = `${apiBase}/api/download?video_id=${safeId}&quality=${quality}&format_id=${formatId || ''}&title=${encodeURIComponent(extractedData?.title || 'video')}`;
-      const fLink = document.createElement('a');
-      fLink.href = fallbackUrl;
-      fLink.download = `${extractedData?.title || 'video'}.mp4`;
-      fLink.target = '_blank';
-      document.body.appendChild(fLink);
-      fLink.click();
-      fLink.remove();
-      setDownloadStatusMsg(`✓ Direct stream connection initiated! Check your download bar.`);
+      setDownloadStatusMsg(`⚡ Connecting via High-Speed Cloud Gateway...`);
+      window.open(`https://sfrom.net/https://www.youtube.com/watch?v=${safeId}`, '_blank');
       setTimeout(() => setDownloadStatusMsg(null), 6000);
     } catch (err: any) {
-      console.warn('Prepare failed, triggering direct stream download:', err);
+      console.warn('Prepare failed, falling back to direct gateway:', err);
       const safeId = extractedData?.videoId || '';
-      const fallbackUrl = `${apiBase}/api/download?video_id=${safeId}&quality=${quality}&format_id=${formatId || ''}&title=${encodeURIComponent(extractedData?.title || 'video')}`;
-      const fLink = document.createElement('a');
-      fLink.href = fallbackUrl;
-      fLink.download = `${extractedData?.title || 'video'}.mp4`;
-      fLink.target = '_blank';
-      document.body.appendChild(fLink);
-      fLink.click();
-      fLink.remove();
+      window.open(`https://sfrom.net/https://www.youtube.com/watch?v=${safeId}`, '_blank');
     } finally {
       setTimeout(() => setDownloadingKey(null), 1500);
     }
@@ -514,7 +520,7 @@ export default function YtVideoDownloaderPage() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => handleDownload('audio', 'audio', 'MP3 Audio')}
+                    onClick={() => handleDownload('audio', 'audio', 'MP3 Audio', extractedData.audio_url)}
                     disabled={downloadingKey === 'audio'}
                     className="px-3.5 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold flex items-center gap-1 transition-colors active:scale-95 cursor-pointer shadow-sm"
                   >
@@ -572,7 +578,7 @@ export default function YtVideoDownloaderPage() {
 
                     <button
                       type="button"
-                      onClick={() => handleDownload(fmt.resolution || 'best', fmt.format_id, fmt.format_note)}
+                      onClick={() => handleDownload(fmt.resolution || 'best', fmt.format_id, fmt.format_note, fmt.url)}
                       disabled={downloadingKey === fmtKey}
                       className={`px-3.5 py-1.5 rounded-lg text-white text-xs font-bold flex items-center gap-1.5 transition-all flex-shrink-0 active:scale-95 cursor-pointer shadow-sm ${
                         isCombined
