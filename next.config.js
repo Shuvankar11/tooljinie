@@ -1,5 +1,14 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  experimental: {
+    serverComponentsExternalPackages: [
+      'jsdom',
+      '@napi-rs/canvas',
+      'youtubei.js',
+      'bgutils-js',
+      'googlevideo',
+    ],
+  },
   // TODO(security): Add Content-Security-Policy headers for production deployment.
   // Consider adding: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:;
   async headers() {

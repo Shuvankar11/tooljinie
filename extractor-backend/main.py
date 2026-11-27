@@ -274,6 +274,224 @@ def fetch_cobalt_stream(target_url: str, is_audio: bool = False) -> Optional[str
             continue
     return None
 
+def build_ytdlp_strategies() -> List[dict]:
+    """
+    Returns ordered yt-dlp option overrides so stale cookies never block cookie-less
+    PO-token / mobile InnerTube extraction, while keeping authenticated cookies as fallback.
+    """
+    strategies: List[dict] = [
+        # 1. Fresh cookie-less extraction with Node JS runtime + bgutil PO Token HTTP provider (auto on :4416)
+        {
+            'label': 'pot-mweb-tv',
+            'js_runtimes': {'node': {}},
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['mweb', 'tv', 'web'],
+                }
+            },
+        },
+        # 2. Mobile InnerTube clients (Android / iOS) without cookies
+        {
+            'label': 'android-ios-innertube',
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['android', 'ios', 'android_vr'],
+                }
+            },
+        },
+    ]
+
+    cookie_file = find_cookie_file()
+    if cookie_file:
+        strategies.append({
+            'label': 'authenticated-cookies',
+            'cookiefile': cookie_file,
+            'js_runtimes': {'node': {}},
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['mweb', 'web'],
+                }
+            },
+        })
+
+    return strategies
+
+def run_ytdlp_with_strategies(target_url: str, base_opts: dict, download: bool = False) -> tuple:
+    """Executes yt-dlp across extraction strategies until one succeeds cleanly."""
+    last_error: Optional[Exception] = None
+    is_youtube = bool(extract_youtube_id(target_url)) or "youtube.com" in target_url or "youtu.be" in target_url
+
+    if not is_youtube:
+        opts = dict(base_opts)
+        cookie_file = find_cookie_file()
+        if cookie_file:
+            opts['cookiefile'] = cookie_file
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target_url, download=download)
+            return info, (ydl.prepare_filename(info) if info else None)
+
+    for strategy in build_ytdlp_strategies():
+        opts = dict(base_opts)
+        for key in ('cookiefile', 'js_runtimes', 'extractor_args'):
+            if key in strategy:
+                opts[key] = strategy[key]
+        try:
+            logger.info(f"Trying yt-dlp strategy '{strategy['label']}' for {target_url}")
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(target_url, download=download)
+                if info:
+                    return info, ydl.prepare_filename(info)
+        except Exception as exc:
+            last_error = exc
+            logger.warning(f"Strategy '{strategy['label']}' failed: {str(exc)[:180]}")
+            continue
+
+    if last_error:
+        raise last_error
+    raise yt_dlp.utils.DownloadError("All YouTube extraction strategies failed.")
+
+def fallback_youtube_innertube(video_id: str) -> Optional[ExtractResponse]:
+    """Direct InnerTube fallback using ANDROID and IOS player endpoints."""
+    clients = [
+        (
+            "ANDROID",
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+            {
+                "client": {
+                    "clientName": "ANDROID",
+                    "clientVersion": "20.10.38",
+                    "osName": "Android",
+                    "osVersion": "14",
+                    "androidSdkVersion": 34,
+                    "hl": "en",
+                    "gl": "US",
+                }
+            },
+        ),
+        (
+            "IOS",
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            {
+                "client": {
+                    "clientName": "IOS",
+                    "clientVersion": "20.10.4",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "18.3.2.22D82",
+                    "hl": "en",
+                    "gl": "US",
+                }
+            },
+        ),
+    ]
+
+    for cname, ua, ctx in clients:
+        try:
+            payload = json.dumps({
+                "videoId": video_id,
+                "context": ctx,
+                "contentCheckOk": True,
+                "racyCheckOk": True,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                data=payload,
+                headers={"Content-Type": "application/json", "User-Agent": ua},
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if (data.get("playabilityStatus") or {}).get("status") != "OK":
+                continue
+
+            details = data.get("videoDetails") or {}
+            title = details.get("title") or "YouTube Video"
+            thumbs = (details.get("thumbnail") or {}).get("thumbnails") or []
+            thumb = thumbs[-1].get("url") if thumbs else f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg"
+            duration = int(details.get("lengthSeconds") or 0) or None
+
+            streaming = data.get("streamingData") or {}
+            prog = streaming.get("formats") or []
+            adap = streaming.get("adaptiveFormats") or []
+
+            formats: List[FormatInfo] = []
+            seen_heights = set()
+            for item in prog:
+                u = item.get("url")
+                if not u:
+                    continue
+                h = item.get("height") or 360
+                seen_heights.add(h)
+                formats.append(
+                    FormatInfo(
+                        format_id=str(item.get("itag") or "18"),
+                        format_note=f"{h}p MP4 (Video + Song)",
+                        ext="mp4",
+                        resolution=f"{h}p",
+                        url=u,
+                        download_url=f"/api/download?video_id={video_id}&quality={h}p&title={urllib.parse.quote(title)}",
+                        has_video=True,
+                        has_audio=True,
+                    )
+                )
+
+            for item in adap:
+                u = item.get("url")
+                mime = item.get("mimeType") or ""
+                if not u:
+                    continue
+                if mime.startswith("video/mp4"):
+                    h = item.get("height") or 0
+                    if h >= 360 and h not in seen_heights:
+                        seen_heights.add(h)
+                        formats.append(
+                            FormatInfo(
+                                format_id=str(item.get("itag") or ""),
+                                format_note=f"{h}p HD (Video + Song MP4)",
+                                ext="mp4",
+                                resolution=f"{h}p",
+                                url=u,
+                                download_url=f"/api/download?video_id={video_id}&quality={h}p&title={urllib.parse.quote(title)}",
+                                has_video=True,
+                                has_audio=True,
+                            )
+                        )
+
+            formats.sort(key=lambda x: int(re.sub(r'\D', '', x.resolution or '0') or 0), reverse=True)
+            audio_items = [a for a in adap if a.get("url") and (a.get("mimeType") or "").startswith("audio/")]
+            if audio_items:
+                best_a = max(audio_items, key=lambda x: x.get("bitrate") or 0)
+                formats.append(
+                    FormatInfo(
+                        format_id="audio",
+                        format_note="MP3 Audio (High Quality)",
+                        ext="mp3",
+                        resolution="Audio",
+                        url=best_a["url"],
+                        download_url=f"/api/download?video_id={video_id}&quality=audio&title={urllib.parse.quote(title)}",
+                        has_video=False,
+                        has_audio=True,
+                    )
+                )
+
+            if formats:
+                return ExtractResponse(
+                    success=True,
+                    title=title,
+                    thumbnail=thumb,
+                    video_url=formats[0].url,
+                    download_url=f"/api/download?video_id={video_id}&quality=1080p&title={urllib.parse.quote(title)}",
+                    audio_url=formats[-1].url if audio_items else None,
+                    duration=duration,
+                    platform=f"YouTube ({cname} InnerTube)",
+                    videoId=video_id,
+                    formats=formats,
+                )
+        except Exception as e:
+            logger.warning(f"InnerTube {cname} fallback failed: {e}")
+            continue
+    return None
+
 def download_media_with_ytdlp(video_id_or_url: str, quality: str = "1080p", format_id: Optional[str] = None) -> dict:
     """
     Downloads YouTube video using multi-threaded concurrent fragments (8 parallel streams).
@@ -352,17 +570,6 @@ def download_media_with_ytdlp(video_id_or_url: str, quality: str = "1080p", form
         'retries': 3,
     }
 
-    cookie_file = find_cookie_file()
-    if cookie_file:
-        logger.info(f"Applying authenticated cookiefile to yt-dlp: {cookie_file}")
-        ydl_opts['cookiefile'] = cookie_file
-    else:
-        ydl_opts['extractor_args'] = {
-            'youtube': {
-                'player_client': ['android', 'ios', 'mweb'],
-            }
-        }
-
     if is_audio:
         ydl_opts['postprocessors'] = [{
             'key': 'FFmpegExtractAudio',
@@ -370,44 +577,40 @@ def download_media_with_ytdlp(video_id_or_url: str, quality: str = "1080p", form
             'preferredquality': '192',
         }]
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(target_url, download=True)
-        title = info.get('title') or "video"
+    info, prep_file = run_ytdlp_with_strategies(target_url, ydl_opts, download=True)
+    title = (info or {}).get('title') or "video"
 
-        saved_file = None
-        found_ext = ext_target
-        for cand_ext in ['mp4', 'mp3', 'm4a', 'webm', 'mkv']:
-            test_f = f"{out_base}.{cand_ext}"
-            if os.path.exists(test_f) and os.path.getsize(test_f) > 0:
-                saved_file = test_f
-                found_ext = cand_ext
-                break
+    saved_file = None
+    found_ext = ext_target
+    for cand_ext in ['mp4', 'mp3', 'm4a', 'webm', 'mkv']:
+        test_f = f"{out_base}.{cand_ext}"
+        if os.path.exists(test_f) and os.path.getsize(test_f) > 0:
+            saved_file = test_f
+            found_ext = cand_ext
+            break
 
-        if not saved_file:
-            prep_file = ydl.prepare_filename(info)
-            if os.path.exists(prep_file):
-                saved_file = prep_file
-                found_ext = os.path.splitext(prep_file)[1].lstrip('.')
+    if not saved_file and prep_file and os.path.exists(prep_file):
+        saved_file = prep_file
+        found_ext = os.path.splitext(prep_file)[1].lstrip('.')
 
-        if not saved_file or not os.path.exists(saved_file):
-            raise Exception("Downloaded file could not be located on disk.")
+    if not saved_file or not os.path.exists(saved_file):
+        raise Exception("Downloaded file could not be located on disk.")
 
-        return {
-            "file_path": saved_file,
-            "title": title,
-            "ext": found_ext,
-            "size": os.path.getsize(saved_file),
-            "from_cache": False
-        }
+    return {
+        "file_path": saved_file,
+        "title": title,
+        "ext": found_ext,
+        "size": os.path.getsize(saved_file),
+        "from_cache": False
+    }
 
 def fallback_youtube_piped(video_id: str) -> Optional[ExtractResponse]:
     """Fallback resolver using Piped API instances."""
     piped_instances = [
         "https://pipedapi.kavin.rocks",
-        "https://api.piped.privacydev.net",
-        "https://pipedapi.tokhmi.xyz",
-        "https://pipedapi.leptons.xyz",
-        "https://piped-api.garudalinux.org"
+        "https://pipedapi.adminforge.de",
+        "https://api.piped.private.coffee",
+        "https://pipedapi.ducks.party",
     ]
     for instance in piped_instances:
         try:
@@ -549,10 +752,11 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.2.0",
+        "version": "2.3.0",
         "cookies_detected": bool(cookie_file),
+        "pot_provider_active": os.path.exists("/opt/bgutil/build/main.js"),
         "cookie_warning": "YOUTUBE_COOKIES contains only comment header lines. Please export cookies while viewing youtube.com." if has_empty_header else None,
-        "mode": "Full-Speed Multi-Threaded Extraction & Download Engine with Smart Fallbacks"
+        "mode": "Full-Speed Multi-Threaded Extraction with PO-Token & InnerTube Strategies"
     }
 
 @app.post("/api/prepare-download")
@@ -678,9 +882,10 @@ def download_media_stream(
             if url and "googlevideo.com" in url:
                 stream_url = url
             else:
-                gateway_url = f"https://sfrom.net/https://www.youtube.com/watch?v={clean_yt_id}"
-                logger.info(f"Fallback redirecting browser directly to Gateway: {gateway_url}")
-                return RedirectResponse(url=gateway_url, status_code=307)
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Cloud download blocked by YouTube for this datacenter IP: {err_str}"
+                )
 
     # Fallback for raw direct streams
     stream_url = url
@@ -744,32 +949,20 @@ def fast_download_to_disk(payload: FastDownloadRequest):
         'concurrent_fragment_downloads': 8,
     }
 
-    cookie_file = find_cookie_file()
-    if cookie_file:
-        ydl_opts['cookiefile'] = cookie_file
-    else:
-        ydl_opts['extractor_args'] = {
-            'youtube': {
-                'player_client': ['android', 'ios', 'mweb'],
-            }
-        }
-
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(target_url, download=True)
-            filename = ydl.prepare_filename(info)
-            if not filename.endswith('.mp4'):
-                filename = os.path.splitext(filename)[0] + '.mp4'
-            base_name = os.path.basename(filename)
+        info, filename = run_ytdlp_with_strategies(target_url, ydl_opts, download=True)
+        if filename and not filename.endswith('.mp4'):
+            filename = os.path.splitext(filename)[0] + '.mp4'
+        base_name = os.path.basename(filename or "video.mp4")
 
-            return {
-                "success": True,
-                "title": info.get("title"),
-                "filename": base_name,
-                "saved_to": filename,
-                "downloads_folder": downloads_dir,
-                "message": f"Downloaded {base_name} at full broadband speed directly to your Downloads folder!"
-            }
+        return {
+            "success": True,
+            "title": (info or {}).get("title"),
+            "filename": base_name,
+            "saved_to": filename,
+            "downloads_folder": downloads_dir,
+            "message": f"Downloaded {base_name} at full broadband speed directly to your Downloads folder!"
+        }
     except Exception as e:
         logger.error(f"Fast download error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Fast download failed: {str(e)}")
@@ -802,23 +995,9 @@ def extract_media_url(payload: ExtractRequest):
         }
     }
 
-    if cookie_file:
-        logger.info(f"Applying authenticated cookiefile to metadata extraction: {cookie_file}")
-        ydl_opts['cookiefile'] = cookie_file
-    else:
-        ydl_opts['extractor_args'] = {
-            'youtube': {
-                'player_client': ['android', 'ios', 'mweb'],
-            }
-        }
-
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(target_url, download=False)
-
-            if not info:
-                raise HTTPException(status_code=404, detail="Could not extract metadata for this URL.")
-
+        info, _ = run_ytdlp_with_strategies(target_url, ydl_opts, download=False)
+        if info:
             if 'entries' in info and info['entries']:
                 info = info['entries'][0]
 
@@ -993,13 +1172,20 @@ def extract_media_url(payload: ExtractRequest):
                 formats=sorted_formats
             )
 
+        raise HTTPException(status_code=404, detail="Could not extract metadata for this URL.")
+
     except yt_dlp.utils.DownloadError as e:
         err_msg = str(e)
         logger.error(f"yt-dlp DownloadError: {err_msg}")
 
         yt_id = extract_youtube_id(url)
         if yt_id:
-            logger.info(f"YouTube URL detected ({yt_id}). Attempting Piped & Invidious fallbacks...")
+            logger.info(f"YouTube URL detected ({yt_id}). Attempting InnerTube, Piped & Invidious fallbacks...")
+            innertube_res = fallback_youtube_innertube(yt_id)
+            if innertube_res:
+                logger.info("InnerTube fallback succeeded!")
+                return innertube_res
+
             piped_res = fallback_youtube_piped(yt_id)
             if piped_res:
                 logger.info("Piped fallback succeeded!")

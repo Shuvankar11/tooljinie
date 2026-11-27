@@ -5,7 +5,6 @@ import {
   Youtube,
   ArrowLeft,
   Download,
-  ExternalLink,
   RefreshCw,
   AlertCircle,
   Film,
@@ -14,7 +13,6 @@ import {
   Copy,
   Check,
   Zap,
-  Terminal,
   ShieldCheck,
 } from 'lucide-react';
 import Link from 'next/link';
@@ -44,97 +42,139 @@ interface ExtractedMedia {
   formats: FormatItem[];
 }
 
+type EngineMode = 'nextjs' | 'local-python' | 'cloud-render';
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
+function triggerBrowserDownload(href: string, filename: string): void {
+  const link = document.createElement('a');
+  link.href = href;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
 export default function YtVideoDownloaderPage() {
   const [url, setUrl] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [loadingHint, setLoadingHint] = useState<string>('Extracting Links...');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [extractedData, setExtractedData] = useState<ExtractedMedia | null>(null);
+  const [engineMode, setEngineMode] = useState<EngineMode>('nextjs');
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [downloadStatusMsg, setDownloadStatusMsg] = useState<string | null>(null);
-  const [backendUrl, setBackendUrl] = useState<string>(
-    process.env.NEXT_PUBLIC_EXTRACTOR_URL || 'https://tooljinie-backend.onrender.com/api/extract'
-  );
-  const apiBase = backendUrl.replace(/\/api\/extract\/?$/, '');
+
+  const cloudExtractUrl =
+    process.env.NEXT_PUBLIC_EXTRACTOR_URL || 'https://tooljinie-backend.onrender.com/api/extract';
+  const cloudApiBase = cloudExtractUrl.replace(/\/api\/extract\/?$/, '');
+
+  const fetchWithTimeout = async (
+    targetUrl: string,
+    options: RequestInit,
+    timeoutMs: number
+  ): Promise<Response> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(targetUrl, { ...options, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   const handleDownload = async (
     quality = '1080p',
     formatId?: string,
-    label?: string,
-    directUrl?: string
+    label?: string
   ) => {
     const key = formatId || quality;
     setDownloadingKey(key);
-
-    // If direct external gateway URL (SaveFrom / Y2Mate)
-    if (directUrl && (directUrl.startsWith('https://') || directUrl.startsWith('http://')) && !directUrl.includes('localhost') && !directUrl.includes('onrender.com')) {
-      window.open(directUrl, '_blank');
-      setDownloadingKey(null);
-      return;
-    }
-
-    if (extractedData?.platform?.includes('Gateway')) {
-      const safeId = extractedData?.videoId || '';
-      if (formatId === 'audio' || quality === 'audio') {
-        window.open(`https://sfrom.net/https://www.youtube.com/watch?v=${safeId}`, '_blank');
-      } else {
-        window.open(`https://sfrom.net/https://www.youtube.com/watch?v=${safeId}`, '_blank');
-      }
-      setDownloadingKey(null);
-      return;
-    }
-
-    setDownloadStatusMsg(`⚡ Downloading from YouTube at full line speed (10 - 50 MB/s)...`);
+    setErrorMessage(null);
+    setDownloadStatusMsg(
+      quality === 'audio'
+        ? '⚡ Extracting & preparing high-quality audio...'
+        : `⚡ Preparing ${label || quality} (Video + Audio MP4)... Please wait a moment.`
+    );
 
     try {
-      const res = await fetch(`${apiBase}/api/prepare-download`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          url: url.trim(),
-          quality,
-          format_id: formatId,
-          title: extractedData?.title,
-        }),
-      });
+      if (engineMode === 'nextjs') {
+        const res = await fetch('/api/yt-video/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            videoId: extractedData?.videoId,
+            url: url.trim(),
+            quality,
+            title: extractedData?.title,
+          }),
+        });
 
-      if (res.ok) {
-        const data = await res.json();
-        if (data.download_url) {
-          setDownloadStatusMsg(`✓ Ready in ${data.duration}s! Browser download started.`);
-          // Trigger Chrome download bar immediately!
-          const link = document.createElement('a');
-          link.href = data.download_url.startsWith('http')
-            ? data.download_url
-            : `${apiBase}${data.download_url}`;
-          link.download = data.filename || `${extractedData?.title || 'video'}.mp4`;
-          link.target = '_blank';
-          document.body.appendChild(link);
-          link.click();
-          link.remove();
-          setTimeout(() => setDownloadStatusMsg(null), 6000);
-          return;
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.download_url) {
+          throw new Error(data?.error || 'Could not prepare download from direct stream engine.');
         }
+
+        setDownloadStatusMsg(
+          `✓ Ready in ${data.duration || 'a few'}s (${formatBytes(data.size) || 'MP4'})! Chrome download started.`
+        );
+        triggerBrowserDownload(data.download_url, data.filename || 'video.mp4');
+        setTimeout(() => setDownloadStatusMsg(null), 7000);
+        return;
       }
 
-      // If cloud backend encounters YouTube bot check, gracefully open fast gateway
-      const safeId = extractedData?.videoId || '';
-      setDownloadStatusMsg(`⚡ Connecting via High-Speed Cloud Gateway...`);
-      window.open(`https://sfrom.net/https://www.youtube.com/watch?v=${safeId}`, '_blank');
-      setTimeout(() => setDownloadStatusMsg(null), 6000);
-    } catch (err: any) {
-      console.warn('Prepare failed, falling back to direct gateway:', err);
-      const safeId = extractedData?.videoId || '';
-      window.open(`https://sfrom.net/https://www.youtube.com/watch?v=${safeId}`, '_blank');
+      const activeBase = engineMode === 'local-python' ? 'http://localhost:8000' : cloudApiBase;
+      const res = await fetchWithTimeout(
+        `${activeBase}/api/prepare-download`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: url.trim(),
+            quality,
+            format_id: formatId,
+            title: extractedData?.title,
+          }),
+        },
+        120000
+      );
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.download_url) {
+        throw new Error(
+          data?.detail || 'Cloud extractor could not download this video right now.'
+        );
+      }
+
+      setDownloadStatusMsg(`✓ Ready in ${data.duration}s! Browser download started.`);
+      const finalHref = data.download_url.startsWith('http')
+        ? data.download_url
+        : `${activeBase}${data.download_url}`;
+      triggerBrowserDownload(finalHref, data.filename || `${extractedData?.title || 'video'}.mp4`);
+      setTimeout(() => setDownloadStatusMsg(null), 7000);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Download failed.';
+      setDownloadStatusMsg(null);
+      setErrorMessage(msg);
     } finally {
-      setTimeout(() => setDownloadingKey(null), 1500);
+      setTimeout(() => setDownloadingKey(null), 800);
     }
   };
 
   const formatDuration = (seconds?: number): string => {
     if (!seconds) return '';
-    const mins = Math.floor(seconds / 60);
+    const hrs = Math.floor(seconds / 3600);
+    const mins = Math.floor((seconds % 3600) / 60);
     const secs = seconds % 60;
+    if (hrs > 0) {
+      return `${hrs}:${mins < 10 ? '0' : ''}${mins}:${secs < 10 ? '0' : ''}${secs}`;
+    }
     return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
   };
 
@@ -147,145 +187,118 @@ export default function YtVideoDownloaderPage() {
       return;
     }
 
-    // Basic client validation
-    const ytRegex = /^(https?:\/\/)?(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)[\w-]{11}/i;
+    const ytRegex =
+      /^(https?:\/\/)?(www\.|m\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/|live\/)|youtu\.be\/)[\w-]{11}/i;
     if (!ytRegex.test(cleanUrl)) {
-      setErrorMessage('Please enter a valid YouTube link (e.g. youtube.com/watch?v=... or youtu.be/...)');
+      setErrorMessage(
+        'Please enter a valid YouTube link (e.g. youtube.com/watch?v=... or youtu.be/...)'
+      );
       return;
     }
 
     setIsLoading(true);
+    setLoadingHint('Extracting Links...');
     setErrorMessage(null);
     setExtractedData(null);
+    setDownloadStatusMsg(null);
 
     try {
-      // Extract video ID first
-      const videoIdMatch = cleanUrl.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|shorts\/|embed\/|v\/))([\w-]{11})/i);
-      const videoId = videoIdMatch ? videoIdMatch[1] : null;
-
-      let directData: ExtractedMedia | null = null;
-
-      // 1. First Priority: Local Python Extractor (http://localhost:8000)
-      // Runs on your residential IP — YouTube NEVER blocks residential home connections!
+      // 1. Check optional local Python extractor quickly (1s timeout)
       try {
-        const localRes = await fetch('http://localhost:8000/api/extract', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: cleanUrl }),
-        });
-        if (localRes.ok) {
-          const lData = await localRes.json();
-          if (lData.video_url) {
-            directData = lData;
-          }
-        }
-      } catch (err) {
-        // Local not active, proceed to cloud
-      }
-
-      // 2. Second Priority: Cloud Extractor (KataBump / remote)
-      if (!directData) {
-        try {
-          const cloudRes = await fetch(backendUrl, {
+        const localRes = await fetchWithTimeout(
+          'http://localhost:8000/api/extract',
+          {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ url: cleanUrl }),
-          });
-          if (cloudRes.ok) {
-            const cData = await cloudRes.json();
-            if (cData.video_url) {
-              directData = cData;
-            }
+          },
+          1000
+        );
+        if (localRes.ok) {
+          const lData = await localRes.json();
+          if (lData?.video_url) {
+            setEngineMode('local-python');
+            setExtractedData(lData);
+            return;
           }
-        } catch (err) {
-          // Cloud unreachable
         }
+      } catch {
+        // Local Python server not running; continue to built-in Next.js engine
       }
 
-      // If backend returned direct Google CDN stream links, render immediately
-      if (directData) {
-        setExtractedData(directData);
-        return;
+      // 2. Native Built-in Next.js Engine (Fast YouTube InnerTube + Local FFmpeg muxing)
+      setLoadingHint('Fetching direct YouTube streams...');
+      try {
+        const nextRes = await fetchWithTimeout(
+          '/api/yt-video',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: cleanUrl }),
+          },
+          12000
+        );
+        if (nextRes.ok) {
+          const nData = await nextRes.json();
+          if (nData?.success && (nData?.formats?.length > 0 || nData?.video_url)) {
+            setEngineMode('nextjs');
+            setExtractedData(nData);
+            return;
+          }
+        }
+      } catch {
+        // Proceed to Render Cloud backend
       }
 
-      // 3. Fallback: High-Speed Web Mirrors (Unblocked globally)
-      if (videoId) {
-        let videoTitle = 'YouTube Video';
-        let videoThumbnail = `https://img.youtube.com/vi/${videoId}/maxresdefault.jpg`;
-
-        try {
-          const oembedRes = await fetch(
-            `https://noembed.com/embed?url=https://www.youtube.com/watch?v=${videoId}`
-          );
-          if (oembedRes.ok) {
-            const oembedData = await oembedRes.json();
-            if (oembedData.title) videoTitle = oembedData.title;
-            if (oembedData.thumbnail_url) videoThumbnail = oembedData.thumbnail_url;
-          }
-        } catch (e) {
-          console.warn('oEmbed fetch skipped');
+      // 3. 24/7 Cloud Extractor Backend (Render)
+      setLoadingHint('Connecting to Cloud Extractor...');
+      let cloudErrorDetail: string | null = null;
+      try {
+        const cloudRes = await fetchWithTimeout(
+          cloudExtractUrl,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: cleanUrl }),
+          },
+          45000
+        );
+        const cData = await cloudRes.json().catch(() => null);
+        if (cloudRes.ok && cData?.video_url) {
+          setEngineMode('cloud-render');
+          setExtractedData(cData);
+          return;
         }
-
-        setExtractedData({
-          success: true,
-          title: videoTitle,
-          thumbnail: videoThumbnail,
-          videoId: videoId,
-          video_url: `https://sfrom.net/https://www.youtube.com/watch?v=${videoId}`,
-          audio_url: `https://sfrom.net/https://www.youtube.com/watch?v=${videoId}`,
-          platform: 'YouTube (Direct Download Gateway)',
-          formats: [
-            {
-              format_id: 'sfrom_1080',
-              format_note: 'SaveFrom Fast HD (MP4 Video + Audio)',
-              resolution: '1080p / 720p HD',
-              url: `https://sfrom.net/https://www.youtube.com/watch?v=${videoId}`,
-              has_video: true,
-              has_audio: true,
-            },
-            {
-              format_id: 'y2mate',
-              format_note: 'Y2Mate Direct Gateway (All Resolutions)',
-              resolution: 'Full HD / MP4',
-              url: `https://www.y2mate.com/youtube/${videoId}`,
-              has_video: true,
-              has_audio: true,
-            },
-            {
-              format_id: 'thumb',
-              format_note: '1080p HD Video Thumbnail (JPG Direct)',
-              resolution: 'Thumbnail HD',
-              url: `https://img.youtube.com/vi/${videoId}/maxresdefault.jpg`,
-              has_video: false,
-              has_audio: false,
-            },
-          ],
-        });
-        return;
+        if (cData?.detail) {
+          cloudErrorDetail = String(cData.detail);
+        }
+      } catch {
+        cloudErrorDetail = 'Cloud extractor timed out or could not be reached.';
       }
 
       throw new Error(
-        'Could not parse this YouTube video link. Please verify the URL and try again.'
+        cloudErrorDetail ||
+          'Could not extract streams for this video. Please verify the link is public and try again.'
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Unknown error';
-      if (msg.includes('Failed to fetch') || msg.includes('NetworkError')) {
-        setErrorMessage(
-          `Cannot connect to Extractor Backend at ${backendUrl}. Make sure the FastAPI backend is running: run "start.bat" in the extractor-backend directory.`
-        );
-      } else {
-        setErrorMessage(msg);
-      }
+      const msg = err instanceof Error ? err.message : 'Unknown extraction error';
+      setErrorMessage(msg);
     } finally {
       setIsLoading(false);
     }
   };
 
   const copyToClipboard = (link: string) => {
+    if (!link) return;
     navigator.clipboard.writeText(link);
     setCopiedUrl(link);
     setTimeout(() => setCopiedUrl(null), 2000);
   };
+
+  const bestHdQuality =
+    extractedData?.formats.find((f) => f.has_video && f.resolution?.includes('1080'))?.resolution ||
+    extractedData?.formats.find((f) => f.has_video)?.resolution ||
+    '1080p';
 
   return (
     <div className="max-w-4xl mx-auto px-4 sm:px-6 py-8 space-y-8">
@@ -308,7 +321,7 @@ export default function YtVideoDownloaderPage() {
             YouTube Video Downloader HQ
           </h1>
           <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-            Powered by Python <code className="bg-slate-100 dark:bg-slate-800 px-1 py-0.5 rounded text-blue-600 dark:text-blue-400 font-mono">yt-dlp</code> engine with Zero Server Bandwidth.
+            Direct high-speed MP4 (Video + Audio) and MP3 audio extraction with automatic FFmpeg muxing.
           </p>
         </div>
       </div>
@@ -317,7 +330,7 @@ export default function YtVideoDownloaderPage() {
       <div className="p-4 rounded-2xl bg-blue-50/80 dark:bg-blue-950/40 border border-blue-200/80 dark:border-blue-900/50 flex items-start gap-3">
         <Zap className="w-5 h-5 text-blue-600 dark:text-blue-400 flex-shrink-0 mt-0.5" />
         <div className="text-xs text-blue-900 dark:text-blue-200 leading-relaxed">
-          <span className="font-bold">Zero Server Bandwidth (Direct CDN Link):</span> The FastAPI backend extracts direct Google CDN stream URLs using <code className="font-mono">yt-dlp</code> with <code className="font-mono">download=False</code>. Videos download directly from Google's servers to your device.
+          <span className="font-bold">Direct Stream + Auto FFmpeg Merge:</span> Extracts real HD Google CDN streams without third-party popups, merges crystal-clear audio, and triggers native browser download.
         </div>
       </div>
 
@@ -344,7 +357,7 @@ export default function YtVideoDownloaderPage() {
               >
                 {isLoading ? (
                   <>
-                    <RefreshCw className="w-4 h-4 animate-spin" /> Extracting Links...
+                    <RefreshCw className="w-4 h-4 animate-spin" /> {loadingHint}
                   </>
                 ) : (
                   <>
@@ -359,9 +372,9 @@ export default function YtVideoDownloaderPage() {
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800/80 text-[11px] text-slate-500">
           <span className="flex items-center gap-1.5">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-            Backend: <code className="font-mono text-slate-600 dark:text-slate-400">{backendUrl}</code>
+            Engine: Hybrid Direct Stream + Cloud Extractor
           </span>
-          <span>1080p / 720p / 480p / MP3 Audio</span>
+          <span>1080p / 720p / 480p / 360p MP4 / MP3 Audio</span>
         </div>
       </div>
 
@@ -370,18 +383,9 @@ export default function YtVideoDownloaderPage() {
         <div className="p-5 rounded-2xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 space-y-2">
           <div className="flex items-center gap-2 font-bold text-sm">
             <AlertCircle className="w-5 h-5 flex-shrink-0" />
-            <span>Extraction Failed</span>
+            <span>Action Failed</span>
           </div>
           <p className="text-xs leading-relaxed pl-7">{errorMessage}</p>
-          {errorMessage.includes('localhost:8000') && (
-            <div className="ml-7 pt-2 text-xs text-slate-600 dark:text-slate-400 bg-white/60 dark:bg-black/30 p-3 rounded-xl border border-red-200/50 dark:border-red-900/30 font-mono">
-              <p className="font-sans font-semibold text-slate-800 dark:text-slate-200 mb-1">
-                To start the Python Extractor backend:
-              </p>
-              <code>cd &quot;D:\TOOL JINIE\extractor-backend&quot;</code><br />
-              <code>start.bat</code> (or <code>uvicorn main:app --port 8000</code>)
-            </div>
-          )}
         </div>
       )}
 
@@ -413,7 +417,7 @@ export default function YtVideoDownloaderPage() {
                 {extractedData.title}
               </h2>
               <p className="text-xs text-slate-500">
-                Source: {extractedData.platform || 'YouTube'} • Direct Google CDN Stream
+                Source: {extractedData.platform || 'YouTube'}
               </p>
             </div>
           </div>
@@ -423,26 +427,27 @@ export default function YtVideoDownloaderPage() {
             <div className="space-y-1 text-center sm:text-left">
               <span className="text-xs font-semibold text-red-100 uppercase tracking-wider flex items-center justify-center sm:justify-start gap-1.5">
                 <Zap className="w-3.5 h-3.5 fill-amber-300 text-amber-300" />
-                Full Broadband Speed (10 - 50 MB/s) • No Speed Limit
+                Full Broadband Speed • Video + Synced Audio
               </span>
-              <h3 className="text-lg sm:text-xl font-extrabold">Download High Quality (Video + Song)</h3>
+              <h3 className="text-lg sm:text-xl font-extrabold">
+                Download High Quality ({bestHdQuality})
+              </h3>
               <p className="text-xs text-red-100/90">
-                Full 1080p MP4 with crystal-clear audio merged via FFmpeg.
+                Complete MP4 with crystal-clear audio merged directly into your Downloads.
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
-              {/* Primary: Real Browser Download (Triggers Chrome Download Bar at 20-50 MB/s) */}
               <button
                 type="button"
-                onClick={() => handleDownload('1080p', undefined, '1080p Full HD')}
-                disabled={downloadingKey === '1080p'}
-                className="px-6 py-3.5 rounded-xl bg-white text-red-600 hover:bg-red-50 active:scale-95 font-extrabold text-sm shadow-xl transition-all flex items-center gap-2 cursor-pointer"
+                onClick={() => handleDownload(bestHdQuality, undefined, `${bestHdQuality} HD`)}
+                disabled={downloadingKey !== null}
+                className="px-6 py-3.5 rounded-xl bg-white text-red-600 hover:bg-red-50 active:scale-95 font-extrabold text-sm shadow-xl transition-all flex items-center gap-2 cursor-pointer disabled:opacity-70"
               >
-                {downloadingKey === '1080p' ? (
+                {downloadingKey === bestHdQuality ? (
                   <>
                     <RefreshCw className="w-5 h-5 animate-spin text-red-600" />
-                    <span>⚡ Downloading (Full Speed)...</span>
+                    <span>Preparing MP4...</span>
                   </>
                 ) : (
                   <>
@@ -452,101 +457,81 @@ export default function YtVideoDownloaderPage() {
                 )}
               </button>
 
-              <button
-                type="button"
-                onClick={() => copyToClipboard(extractedData.video_url)}
-                className="p-3 rounded-xl bg-white/20 hover:bg-white/30 text-white transition-colors"
-                title="Copy Direct URL"
-              >
-                {copiedUrl === extractedData.video_url ? (
-                  <Check className="w-4 h-4 text-emerald-300" />
-                ) : (
-                  <Copy className="w-4 h-4" />
-                )}
-              </button>
+              {extractedData.video_url && (
+                <button
+                  type="button"
+                  onClick={() => copyToClipboard(extractedData.video_url)}
+                  className="p-3 rounded-xl bg-white/20 hover:bg-white/30 text-white transition-colors"
+                  title="Copy Direct CDN URL"
+                >
+                  {copiedUrl === extractedData.video_url ? (
+                    <Check className="w-4 h-4 text-emerald-300" />
+                  ) : (
+                    <Copy className="w-4 h-4" />
+                  )}
+                </button>
+              )}
             </div>
           </div>
 
           {/* Download Speed & Status Notice */}
           {downloadStatusMsg && (
             <div className="p-4 rounded-2xl bg-gradient-to-r from-emerald-500/10 via-teal-500/10 to-blue-500/10 border border-emerald-500/30 flex items-center gap-3 text-sm font-semibold text-emerald-800 dark:text-emerald-200 animate-in fade-in duration-200">
-              <Zap className="w-5 h-5 text-emerald-600 animate-bounce flex-shrink-0" />
+              <Zap className="w-5 h-5 text-emerald-600 flex-shrink-0" />
               <span>{downloadStatusMsg}</span>
             </div>
           )}
 
-          {/* Audio & Alternative Formats */}
+          {/* Available Formats Grid */}
           <div className="space-y-3 pt-2">
             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-              <Film className="w-4 h-4 text-blue-600" /> Available Format Streams &amp; Mirrors
+              <Film className="w-4 h-4 text-blue-600" /> Available Qualities &amp; Audio Formats
             </h4>
 
-            {/* In-Page 1-Click Converter Widget */}
-            {extractedData.videoId && (
-              <div className="p-4 rounded-2xl bg-blue-50/60 dark:bg-blue-950/30 border border-blue-200/60 dark:border-blue-900/40 space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-blue-950 dark:text-blue-200 flex items-center gap-1.5">
-                    <Zap className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                    Instant In-Page Downloader (No Redirects)
-                  </span>
-                  <span className="text-[10px] text-blue-600 dark:text-blue-400 font-semibold">Fast CDN</span>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <iframe
-                    src={`https://api.vevioz.com/api/button/mp4/${extractedData.videoId}`}
-                    className="w-full h-14 rounded-xl border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-900"
-                    scrolling="no"
-                    title="Direct MP4 Downloader"
-                  />
-                  <iframe
-                    src={`https://api.vevioz.com/api/button/mp3/${extractedData.videoId}`}
-                    className="w-full h-14 rounded-xl border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-900"
-                    scrolling="no"
-                    title="Direct MP3 Downloader"
-                  />
-                </div>
-              </div>
-            )}
-
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {/* Direct Audio Format */}
-              {extractedData.audio_url && (
-                <div className="p-3.5 rounded-xl border border-purple-200 dark:border-purple-800 bg-purple-50/40 dark:bg-purple-950/20 flex items-center justify-between">
-                  <div>
-                    <span className="font-bold text-xs text-slate-900 dark:text-white flex items-center gap-1">
-                      <Music className="w-3.5 h-3.5 text-purple-600" /> Audio Only (M4A/MP3)
-                    </span>
-                    <span className="text-[10px] text-purple-600 dark:text-purple-400 font-semibold">Highest Bitrate Audio</span>
+              {/* Standalone Audio Card (if not already present in formats) */}
+              {extractedData.audio_url &&
+                !extractedData.formats.some((f) => !f.has_video && f.has_audio) && (
+                  <div className="p-3.5 rounded-xl border border-purple-200 dark:border-purple-800 bg-purple-50/40 dark:bg-purple-950/20 flex items-center justify-between">
+                    <div>
+                      <span className="font-bold text-xs text-slate-900 dark:text-white flex items-center gap-1">
+                        <Music className="w-3.5 h-3.5 text-purple-600" /> Audio Only (MP3)
+                      </span>
+                      <span className="text-[10px] text-purple-600 dark:text-purple-400 font-semibold">
+                        Highest Bitrate Audio
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDownload('audio', 'audio', 'MP3 Audio')}
+                      disabled={downloadingKey !== null}
+                      className="px-3.5 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold flex items-center gap-1 transition-colors active:scale-95 cursor-pointer shadow-sm disabled:opacity-70"
+                    >
+                      {downloadingKey === 'audio' ? (
+                        <>
+                          <RefreshCw className="w-3 h-3 animate-spin" />
+                          <span>Preparing...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="w-3 h-3" />
+                          <span>Audio (MP3)</span>
+                        </>
+                      )}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleDownload('audio', 'audio', 'MP3 Audio', extractedData.audio_url)}
-                    disabled={downloadingKey === 'audio'}
-                    className="px-3.5 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold flex items-center gap-1 transition-colors active:scale-95 cursor-pointer shadow-sm"
-                  >
-                    {downloadingKey === 'audio' ? (
-                      <>
-                        <RefreshCw className="w-3 h-3 animate-spin" />
-                        <span>Preparing...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Download className="w-3 h-3" />
-                        <span>Audio (MP3)</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              )}
+                )}
 
-              {/* Other Extracted Formats */}
               {extractedData.formats.map((fmt, idx) => {
                 const isCombined = fmt.has_audio && fmt.has_video;
                 const isAudioOnly = !fmt.has_video && fmt.has_audio;
                 const fmtKey = fmt.format_id || fmt.resolution || String(idx);
+                const sizeText = formatBytes(fmt.filesize_approx);
+                const requestedQuality = isAudioOnly ? 'audio' : fmt.resolution || 'best';
+
                 return (
                   <div
-                    key={idx}
+                    key={fmtKey}
                     className={`p-3.5 rounded-xl border flex items-center justify-between transition-all ${
                       isCombined
                         ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/40 dark:bg-emerald-950/20'
@@ -559,7 +544,7 @@ export default function YtVideoDownloaderPage() {
                       <span className="font-bold text-xs text-slate-900 dark:text-white block truncate">
                         {fmt.format_note || fmt.resolution || `Stream #${idx + 1}`}
                       </span>
-                      <span className="text-[10px] flex items-center gap-1 mt-0.5">
+                      <span className="text-[10px] flex items-center gap-1.5 mt-0.5">
                         {isCombined ? (
                           <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
                             ✓ Complete Video + Song
@@ -570,17 +555,20 @@ export default function YtVideoDownloaderPage() {
                           </span>
                         ) : (
                           <span className="text-blue-600 dark:text-blue-400 font-semibold">
-                            ✓ High-Def MP4 + Sound
+                            ✓ HD Video + Merged Audio
                           </span>
                         )}
+                        {sizeText && <span className="text-slate-400">• {sizeText}</span>}
                       </span>
                     </div>
 
                     <button
                       type="button"
-                      onClick={() => handleDownload(fmt.resolution || 'best', fmt.format_id, fmt.format_note, fmt.url)}
-                      disabled={downloadingKey === fmtKey}
-                      className={`px-3.5 py-1.5 rounded-lg text-white text-xs font-bold flex items-center gap-1.5 transition-all flex-shrink-0 active:scale-95 cursor-pointer shadow-sm ${
+                      onClick={() =>
+                        handleDownload(requestedQuality, fmt.format_id, fmt.format_note)
+                      }
+                      disabled={downloadingKey !== null}
+                      className={`px-3.5 py-1.5 rounded-lg text-white text-xs font-bold flex items-center gap-1.5 transition-all flex-shrink-0 active:scale-95 cursor-pointer shadow-sm disabled:opacity-70 ${
                         isCombined
                           ? 'bg-emerald-600 hover:bg-emerald-700'
                           : isAudioOnly
@@ -614,7 +602,7 @@ export default function YtVideoDownloaderPage() {
           Fair Use &amp; Privacy Architecture:
         </p>
         <p>
-          This application connects to your local <code className="font-mono">yt-dlp</code> backend to extract direct origin CDN links. Media streams are never downloaded, saved, or proxied on your web server.
+          ToolJinie resolves direct YouTube stream links for personal offline viewing and automatically cleans up temporary merge caches.
         </p>
       </div>
     </div>
