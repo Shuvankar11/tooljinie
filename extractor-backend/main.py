@@ -1043,6 +1043,33 @@ def is_allowed_googlevideo_url(raw_url: Optional[str]) -> bool:
         return False
 
 
+def _extract_itag(stream_url: Optional[str]) -> Optional[str]:
+    if not stream_url:
+        return None
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(stream_url).query)
+        itag = (qs.get("itag") or [None])[0]
+        if itag and re.fullmatch(r"\d{1,4}", str(itag)):
+            return str(itag)
+    except Exception:
+        pass
+    return None
+
+
+def _download_with_invidious_proxy_fallback(stream_url: str, dest_path: str, video_id: str) -> None:
+    try:
+        download_stream_to_file(stream_url, dest_path)
+        return
+    except Exception as first_err:
+        itag = _extract_itag(stream_url)
+        if itag and re.fullmatch(r"[\w-]{11}", video_id):
+            proxy_url = f"https://yt.chocolatemoo53.com/latest_version?id={video_id}&itag={itag}&local=true"
+            logger.info(f"Direct googlevideo fetch failed ({first_err}); trying Invidious companion proxy for itag={itag}")
+            download_stream_to_file(proxy_url, dest_path)
+            return
+        raise
+
+
 def mux_direct_streams(
     media_id: str,
     safe_tag: str,
@@ -1062,7 +1089,7 @@ def mux_direct_streams(
             final_mp3 = f"{out_base}.mp3"
             if os.path.exists(final_mp3) and os.path.getsize(final_mp3) > 50000:
                 return {"file_path": final_mp3, "title": title, "ext": "mp3", "size": os.path.getsize(final_mp3), "from_cache": True}
-            download_stream_to_file(audio_stream_url, tmp_audio)
+            _download_with_invidious_proxy_fallback(audio_stream_url, tmp_audio, media_id)
             subprocess.run(
                 ["ffmpeg", "-y", "-i", tmp_audio, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", final_mp3],
                 check=True,
@@ -1079,8 +1106,8 @@ def mux_direct_streams(
 
         if is_allowed_googlevideo_url(audio_stream_url) and audio_stream_url != video_stream_url:
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-                fv = ex.submit(download_stream_to_file, video_stream_url, tmp_video)
-                fa = ex.submit(download_stream_to_file, audio_stream_url, tmp_audio)
+                fv = ex.submit(_download_with_invidious_proxy_fallback, video_stream_url, tmp_video, media_id)
+                fa = ex.submit(_download_with_invidious_proxy_fallback, audio_stream_url, tmp_audio, media_id)
                 fv.result()
                 fa.result()
             subprocess.run(
@@ -1090,7 +1117,7 @@ def mux_direct_streams(
                 stderr=subprocess.PIPE,
             )
         else:
-            download_stream_to_file(video_stream_url, final_mp4)
+            _download_with_invidious_proxy_fallback(video_stream_url, final_mp4, media_id)
 
         return {"file_path": final_mp4, "title": title, "ext": "mp4", "size": os.path.getsize(final_mp4), "from_cache": False}
     except Exception as e:
@@ -1129,7 +1156,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.6.0",
+        "version": "2.7.0",
         "cookies_detected": bool(cookie_file),
         "pot_provider_active": is_pot_server_listening(),
         "pot_script_present": os.path.exists("/opt/bgutil/build/main.js"),
@@ -1170,6 +1197,11 @@ def prepare_download(payload: PrepareDownloadRequest):
             )
 
         if not result:
+            if payload.video_stream_url or payload.audio_stream_url:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Direct stream muxing blocked on cloud IP; falling back to direct browser stream.",
+                )
             result = download_media_with_ytdlp(target_url, payload.quality or "1080p", payload.format_id)
         elapsed = round(time.time() - start_time, 2)
         base_name = os.path.basename(result["file_path"])
@@ -1186,6 +1218,8 @@ def prepare_download(payload: PrepareDownloadRequest):
             "download_url": f"/api/get-cached-file?file={base_name}&title={urllib.parse.quote(safe_title)}",
             "message": f"Ready in {elapsed}s at full broadband speed!"
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.warning(f"yt-dlp prepare download failed: {str(e)}. Attempting Cobalt fallback...")
         cobalt_url = fetch_cobalt_stream(target_url, is_audio=is_audio)
