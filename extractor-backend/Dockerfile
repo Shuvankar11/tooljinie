@@ -8,6 +8,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     curl \
+    libatomic1 \
     libpixman-1-0 \
     libcairo2 \
     libpango-1.0-0 \
