@@ -53,6 +53,13 @@ export default function HomePage() {
     <div className="min-h-screen px-4 sm:px-8 py-8 max-w-7xl mx-auto space-y-10">
       {/* Hero Header Section */}
       <div className="text-center max-w-3xl mx-auto space-y-4 pt-4">
+        <div className="flex justify-center">
+          <img
+            src="/logo.jpg"
+            alt="ToolJinie Brand Logo"
+            className="w-16 h-16 rounded-2xl object-cover shadow-lg border border-slate-200 dark:border-slate-700"
+          />
+        </div>
         <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200/80 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-xs font-semibold shadow-xs">
           <Zap className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
           <span>100% Client-Side Engine • Zero Server Cost • Free Forever</span>

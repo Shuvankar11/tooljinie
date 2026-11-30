@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="public/logo.jpg" alt="ToolJinie Brand Logo" width="120" />
+</p>
+
 # ToolJinie — All-in-One Utility Hub 🚀
 
 A modern, fast, and privacy-focused web application packed with 17+ essential everyday utilities. Built with Next.js 14 App Router, TypeScript, and Tailwind CSS.

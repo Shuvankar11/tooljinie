@@ -7,6 +7,10 @@ export const metadata: Metadata = {
   title: 'ToolJinie — All-in-One Utility Hub',
   description:
     'Free online tools: calculators, PDF utilities, image compressor, AI assistants, and social media downloaders. Processed directly in your browser for maximum privacy and performance.',
+  icons: {
+    icon: '/logo.jpg',
+    apple: '/logo.jpg',
+  },
 };
 
 export default function RootLayout({
