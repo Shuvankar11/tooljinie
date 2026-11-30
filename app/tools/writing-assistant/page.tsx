@@ -13,6 +13,7 @@ import {
   FileText,
 } from 'lucide-react';
 import Link from 'next/link';
+import { requestGemini } from '@/lib/backend-config';
 
 type Mode = 'write' | 'rewrite' | 'summarize' | 'expand' | 'grammar' | 'translate';
 
@@ -76,19 +77,8 @@ Return only the translated text.`;
     setErrorMessage(null);
 
     try {
-      const response = await fetch('/api/gemini', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: finalPrompt }),
-      });
-
-      const data = await response.json();
-
-      if (!response.ok || data.error) {
-        throw new Error(data.error || 'Failed to process writing request');
-      }
-
-      setResultText(data.result);
+      const result = await requestGemini(finalPrompt);
+      setResultText(result);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unknown error';
       setErrorMessage(msg);

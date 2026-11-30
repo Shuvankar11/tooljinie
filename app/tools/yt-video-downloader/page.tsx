@@ -16,6 +16,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import Link from 'next/link';
+import { CLOUD_API_BASE, CLOUD_EXTRACT_URL, IS_STATIC_EXPORT } from '@/lib/backend-config';
 
 interface FormatItem {
   format_id?: string;
@@ -71,9 +72,8 @@ export default function YtVideoDownloaderPage() {
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [downloadStatusMsg, setDownloadStatusMsg] = useState<string | null>(null);
 
-  const cloudExtractUrl =
-    process.env.NEXT_PUBLIC_EXTRACTOR_URL || 'https://tooljinie-backend.onrender.com/api/extract';
-  const cloudApiBase = cloudExtractUrl.replace(/\/api\/extract\/?$/, '');
+  const cloudExtractUrl = CLOUD_EXTRACT_URL;
+  const cloudApiBase = CLOUD_API_BASE;
 
   const fetchWithTimeout = async (
     targetUrl: string,
@@ -226,28 +226,30 @@ export default function YtVideoDownloaderPage() {
         // Local Python server not running; continue to built-in Next.js engine
       }
 
-      // 2. Native Built-in Next.js Engine (Fast YouTube InnerTube + Local FFmpeg muxing)
-      setLoadingHint('Fetching direct YouTube streams...');
-      try {
-        const nextRes = await fetchWithTimeout(
-          '/api/yt-video',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: cleanUrl }),
-          },
-          12000
-        );
-        if (nextRes.ok) {
-          const nData = await nextRes.json();
-          if (nData?.success && (nData?.formats?.length > 0 || nData?.video_url)) {
-            setEngineMode('nextjs');
-            setExtractedData(nData);
-            return;
+      // 2. Native Built-in Next.js Engine (skipped on static GitHub Pages export)
+      if (!IS_STATIC_EXPORT) {
+        setLoadingHint('Fetching direct YouTube streams...');
+        try {
+          const nextRes = await fetchWithTimeout(
+            '/api/yt-video',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ url: cleanUrl }),
+            },
+            12000
+          );
+          if (nextRes.ok) {
+            const nData = await nextRes.json();
+            if (nData?.success && (nData?.formats?.length > 0 || nData?.video_url)) {
+              setEngineMode('nextjs');
+              setExtractedData(nData);
+              return;
+            }
           }
+        } catch {
+          // Proceed to Render Cloud backend
         }
-      } catch {
-        // Proceed to Render Cloud backend
       }
 
       // 3. 24/7 Cloud Extractor Backend (Render)

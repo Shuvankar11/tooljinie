@@ -17,6 +17,7 @@ import {
   Play,
 } from 'lucide-react';
 import Link from 'next/link';
+import { CLOUD_EXTRACT_URL, IS_STATIC_EXPORT } from '@/lib/backend-config';
 
 interface FormatItem {
   format_id?: string;
@@ -46,9 +47,7 @@ export default function InstaReelDownloaderPage() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [extractedData, setExtractedData] = useState<ExtractedMedia | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
-  const [backendUrl, setBackendUrl] = useState<string>(
-    process.env.NEXT_PUBLIC_EXTRACTOR_URL || 'https://tooljinie-backend.onrender.com/api/extract'
-  );
+  const [backendUrl, setBackendUrl] = useState<string>(CLOUD_EXTRACT_URL);
 
   const handleExtract = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -102,29 +101,31 @@ export default function InstaReelDownloaderPage() {
         return;
       }
 
-      // 3. Fallback attempt: Internal Next.js API route (/api/insta-reel)
-      try {
-        const fbResponse = await fetch('/api/insta-reel', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: cleanUrl }),
-        });
-
-        const fbData = await fbResponse.json();
-
-        if (fbResponse.ok && fbData.downloadUrl) {
-          setExtractedData({
-            success: true,
-            title: fbData.title || 'Instagram Reel',
-            thumbnail: fbData.thumbnail,
-            video_url: fbData.downloadUrl,
-            platform: 'Instagram (Cloud Fallback)',
-            formats: [],
+      // 3. Fallback attempt: Internal Next.js API route (skipped on static GitHub Pages export)
+      if (!IS_STATIC_EXPORT) {
+        try {
+          const fbResponse = await fetch('/api/insta-reel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: cleanUrl }),
           });
-          return;
+
+          const fbData = await fbResponse.json();
+
+          if (fbResponse.ok && fbData.downloadUrl) {
+            setExtractedData({
+              success: true,
+              title: fbData.title || 'Instagram Reel',
+              thumbnail: fbData.thumbnail,
+              video_url: fbData.downloadUrl,
+              platform: 'Instagram (Cloud Fallback)',
+              formats: [],
+            });
+            return;
+          }
+        } catch (fbErr) {
+          console.warn('Next.js API fallback failed, using instant mirror...');
         }
-      } catch (fbErr) {
-        console.warn('Next.js API fallback failed, using instant mirror...');
       }
 
       // 4. Instant Cloud Mirror (Guaranteed 100% available without server)

@@ -14,6 +14,7 @@ import {
   Sliders,
 } from 'lucide-react';
 import Link from 'next/link';
+import { requestGemini } from '@/lib/backend-config';
 
 export default function InstaCaptionGeneratorPage() {
   const [topic, setTopic] = useState<string>('');
@@ -67,19 +68,7 @@ Separate each caption strictly with "---CAPTION_SPLIT---".
 Do not add conversational preamble. Return only the captions.`;
 
     try {
-      const response = await fetch('/api/gemini', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt }),
-      });
-
-      const data = await response.json();
-
-      if (!response.ok || data.error) {
-        throw new Error(data.error || 'Failed to generate captions from AI');
-      }
-
-      const raw = data.result || '';
+      const raw = await requestGemini(prompt);
       const splitCaptions = raw
         .split('---CAPTION_SPLIT---')
         .map((c: string) => c.trim())

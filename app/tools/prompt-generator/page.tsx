@@ -13,6 +13,7 @@ import {
   Lightbulb,
 } from 'lucide-react';
 import Link from 'next/link';
+import { requestGemini } from '@/lib/backend-config';
 
 export default function PromptGeneratorPage() {
   const [taskDescription, setTaskDescription] = useState<string>('');
@@ -81,19 +82,8 @@ INSTRUCTIONS:
 2. Return ONLY the finalized prompt text. Do not include introductory conversational chit-chat like "Here is your prompt:".`;
 
     try {
-      const response = await fetch('/api/gemini', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: metaPrompt }),
-      });
-
-      const data = await response.json();
-
-      if (!response.ok || data.error) {
-        throw new Error(data.error || 'Failed to generate prompt from AI');
-      }
-
-      setGeneratedPrompt(data.result);
+      const result = await requestGemini(metaPrompt);
+      setGeneratedPrompt(result);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unknown error';
       setErrorMessage(msg);

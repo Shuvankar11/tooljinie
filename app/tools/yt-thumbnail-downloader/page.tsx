@@ -38,20 +38,23 @@ export default function YtThumbnailDownloaderPage() {
     setVideoId(null);
 
     try {
-      const response = await fetch('/api/yt-thumbnail', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: url.trim() }),
-      });
+      const match = url.trim().match(/(?:v=|youtu\.be\/|shorts\/|embed\/)([\w-]{11})/);
+      const extractedId = match?.[1] ?? null;
 
-      const data = await response.json();
-
-      if (!response.ok || data.error) {
-        throw new Error(data.error || 'Failed to extract thumbnails.');
+      if (!extractedId) {
+        throw new Error('Could not extract YouTube video ID from URL.');
       }
 
-      setVideoId(data.videoId);
-      setThumbnails(data.thumbnails);
+      const generatedThumbnails: ThumbnailItem[] = [
+        { quality: 'Max Resolution (1280x720)', url: `https://img.youtube.com/vi/${extractedId}/maxresdefault.jpg` },
+        { quality: 'Standard (640x480)', url: `https://img.youtube.com/vi/${extractedId}/sddefault.jpg` },
+        { quality: 'High (480x360)', url: `https://img.youtube.com/vi/${extractedId}/hqdefault.jpg` },
+        { quality: 'Medium (320x180)', url: `https://img.youtube.com/vi/${extractedId}/mqdefault.jpg` },
+        { quality: 'Default (120x90)', url: `https://img.youtube.com/vi/${extractedId}/default.jpg` },
+      ];
+
+      setVideoId(extractedId);
+      setThumbnails(generatedThumbnails);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unknown error';
       setErrorMessage(msg);

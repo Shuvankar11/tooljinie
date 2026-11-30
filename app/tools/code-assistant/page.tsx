@@ -15,6 +15,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import Link from 'next/link';
+import { requestGemini } from '@/lib/backend-config';
 
 type CodeMode = 'generate' | 'debug' | 'explain' | 'convert' | 'optimize';
 
@@ -114,19 +115,8 @@ Explain the optimizations made and provide the refactored code.`;
     setUiError(null);
 
     try {
-      const response = await fetch('/api/gemini', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: finalPrompt }),
-      });
-
-      const data = await response.json();
-
-      if (!response.ok || data.error) {
-        throw new Error(data.error || 'Failed to complete code request');
-      }
-
-      setResultCode(data.result);
+      const result = await requestGemini(finalPrompt);
+      setResultCode(result);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unknown error';
       setUiError(msg);

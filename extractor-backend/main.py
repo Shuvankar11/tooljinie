@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse, RedirectResponse
+from fastapi.responses import StreamingResponse, FileResponse, RedirectResponse, JSONResponse
 from pydantic import BaseModel
 from typing import Optional, List
 import yt_dlp
@@ -87,6 +87,10 @@ class PrepareDownloadRequest(BaseModel):
     quality: Optional[str] = "1080p"
     format_id: Optional[str] = None
     title: Optional[str] = None
+
+class GeminiRequest(BaseModel):
+    prompt: str
+    model: Optional[str] = "gemini-2.0-flash"
 
 class FastDownloadRequest(BaseModel):
     url: str
@@ -755,6 +759,7 @@ def read_root():
         "version": "2.3.0",
         "cookies_detected": bool(cookie_file),
         "pot_provider_active": os.path.exists("/opt/bgutil/build/main.js"),
+        "gemini_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
         "cookie_warning": "YOUTUBE_COOKIES contains only comment header lines. Please export cookies while viewing youtube.com." if has_empty_header else None,
         "mode": "Full-Speed Multi-Threaded Extraction with PO-Token & InnerTube Strategies"
     }
@@ -1228,6 +1233,58 @@ def extract_media_url(payload: ExtractRequest):
     except Exception as e:
         logger.error(f"Unexpected extraction error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Internal extraction error: {str(e)}")
+
+ALLOWED_GEMINI_MODELS = {"gemini-2.0-flash", "gemini-2.5-flash"}
+
+@app.post("/api/gemini")
+def generate_gemini_content(payload: GeminiRequest):
+    """Proxy Gemini API calls securely using server-side GEMINI_API_KEY."""
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return JSONResponse(
+            status_code=500,
+            content={"error": "Gemini API key is not configured on the backend. Set GEMINI_API_KEY in Render environment variables."}
+        )
+
+    prompt = (payload.prompt or "").strip()
+    if not prompt:
+        return JSONResponse(status_code=400, content={"error": "A non-empty prompt string is required."})
+    if len(prompt) > 10000:
+        return JSONResponse(status_code=400, content={"error": "Prompt is too long. Maximum 10,000 characters."})
+
+    selected_model = payload.model if payload.model in ALLOWED_GEMINI_MODELS else "gemini-2.0-flash"
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{selected_model}:generateContent"
+    req_body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8")
+
+    req = urllib.request.Request(
+        endpoint,
+        data=req_body,
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        candidates = data.get("candidates") or []
+        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+        text = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
+        return {"result": text}
+    except urllib.error.HTTPError as e:
+        err_detail = f"HTTP {e.code}"
+        try:
+            err_json = json.loads(e.read().decode("utf-8"))
+            err_detail = err_json.get("error", {}).get("message") or err_detail
+        except Exception:
+            pass
+        logger.error(f"Gemini upstream HTTP error: {e.code}")
+        return JSONResponse(status_code=500, content={"error": f"AI request failed: {err_detail}"})
+    except Exception as e:
+        logger.error("Gemini proxy request error occurred")
+        return JSONResponse(status_code=500, content={"error": f"AI request failed: {str(e)}"})
 
 if __name__ == "__main__":
     import uvicorn
