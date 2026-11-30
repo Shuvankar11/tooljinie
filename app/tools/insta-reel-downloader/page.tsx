@@ -78,11 +78,14 @@ export default function InstaReelDownloaderPage() {
       let extractorError: string | null = null;
 
       try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 45000);
         const response = await fetch(backendUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: cleanUrl }),
-        });
+          signal: controller.signal,
+        }).finally(() => clearTimeout(timer));
 
         if (response.ok) {
           const data = await response.json();

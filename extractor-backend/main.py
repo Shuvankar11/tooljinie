@@ -39,6 +39,35 @@ app.add_middleware(
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "tooljinie_media_cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
+
+def ensure_pot_server_running() -> None:
+    """Starts the local bgutil PO-Token provider if present and not yet listening on :4416."""
+    script_path = "/opt/bgutil/build/main.js"
+    if not os.path.exists(script_path):
+        return
+    try:
+        with socket.create_connection(("127.0.0.1", 4416), timeout=0.3):
+            return
+    except OSError:
+        pass
+    try:
+        log_file = open("/tmp/bgutil.log", "ab")
+        subprocess.Popen(
+            ["node", script_path, "--port", "4416"],
+            cwd="/opt/bgutil",
+            stdout=log_file,
+            stderr=log_file,
+            start_new_session=True,
+        )
+        logger.info("Started bgutil PO-Token HTTP provider on 127.0.0.1:4416")
+    except Exception as e:
+        logger.warning(f"Failed to start bgutil PO-Token provider: {e}")
+
+
+@app.on_event("startup")
+def on_startup():
+    ensure_pot_server_running()
+
 try:
     import static_ffmpeg
     static_ffmpeg.add_paths()
@@ -746,31 +775,50 @@ def parse_invidious_height(item: dict) -> int:
     return int(m2.group(1)) if m2 else 0
 
 
+def _probe_single_invidious(instance: str, video_id: str) -> Optional[dict]:
+    api_url = f"{instance}/api/v1/videos/{video_id}"
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=22) as resp:
+        if resp.status == 200:
+            data = json.loads(resp.read().decode("utf-8"))
+            if (data.get("formatStreams") or data.get("adaptiveFormats")) and not data.get("error"):
+                return data
+    return None
+
+
 def fetch_invidious_raw(video_id: str) -> Optional[dict]:
-    """Fetches and caches raw video metadata + stream URLs from working Invidious instances."""
+    """Fetches and caches raw video metadata + stream URLs concurrently from working Invidious instances."""
     cached = _INVIDIOUS_VIDEO_CACHE.get(video_id)
     if cached and (time.time() - cached["ts"] < 600):
         return cached["data"]
 
-    for instance in get_invidious_instances():
-        try:
-            api_url = f"{instance}/api/v1/videos/{video_id}"
-            req = urllib.request.Request(
-                api_url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                    "Accept": "application/json",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    if (data.get("formatStreams") or data.get("adaptiveFormats")) and not data.get("error"):
-                        _INVIDIOUS_VIDEO_CACHE[video_id] = {"ts": time.time(), "data": data}
-                        return data
-        except Exception as e:
-            logger.warning(f"Invidious instance {instance} failed: {e}")
-            continue
+    instances = get_invidious_instances()[:6]
+    if not instances:
+        return None
+
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(instances))
+    future_map = {ex.submit(_probe_single_invidious, inst, video_id): inst for inst in instances}
+    try:
+        for future in concurrent.futures.as_completed(future_map, timeout=24):
+            inst = future_map[future]
+            try:
+                data = future.result()
+                if data:
+                    _INVIDIOUS_VIDEO_CACHE[video_id] = {"ts": time.time(), "data": data}
+                    logger.info(f"Invidious instance succeeded: {inst}")
+                    return data
+            except Exception as e:
+                logger.warning(f"Invidious instance {inst} failed: {e}")
+    except concurrent.futures.TimeoutError:
+        logger.warning("Timed out waiting for Invidious instances.")
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     return None
 
 
@@ -999,7 +1047,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.4.0",
+        "version": "2.5.0",
         "cookies_detected": bool(cookie_file),
         "pot_provider_active": is_pot_server_listening(),
         "pot_script_present": os.path.exists("/opt/bgutil/build/main.js"),
