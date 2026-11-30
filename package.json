@@ -2,6 +2,7 @@
   "name": "tooljinie",
   "version": "1.0.0",
   "license": "MIT",
+  "homepage": "https://tooljinie.de5.net",
   "private": true,
   "scripts": {
     "dev": "next dev",

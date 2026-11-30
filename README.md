@@ -2,7 +2,18 @@
   <img src="public/logo.jpg" alt="ToolJinie Brand Logo" width="120" />
 </p>
 
-# ToolJinie — All-in-One Utility Hub 🚀
+<h1 align="center">ToolJinie — All-in-One Utility Hub 🚀</h1>
+
+<p align="center">
+  <a href="https://tooljinie.de5.net">
+    <img src="https://img.shields.io/badge/Live%20Website-tooljinie.de5.net-2563EB?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Live Website" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-10B981?style=for-the-badge" alt="MIT License" />
+  </a>
+</p>
+
+🌐 **Use Live Web App:** **[https://tooljinie.de5.net](https://tooljinie.de5.net)**
 
 A modern, fast, and privacy-focused web application packed with 17+ essential everyday utilities. Built with Next.js 14 App Router, TypeScript, and Tailwind CSS.
 
