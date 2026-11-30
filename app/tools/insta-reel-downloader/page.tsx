@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Instagram,
   ArrowLeft,
@@ -17,7 +17,7 @@ import {
   Play,
 } from 'lucide-react';
 import Link from 'next/link';
-import { CLOUD_EXTRACT_URL, IS_STATIC_EXPORT } from '@/lib/backend-config';
+import { CLOUD_API_BASE, CLOUD_EXTRACT_URL, IS_STATIC_EXPORT } from '@/lib/backend-config';
 
 interface FormatItem {
   format_id?: string;
@@ -48,6 +48,10 @@ export default function InstaReelDownloaderPage() {
   const [extractedData, setExtractedData] = useState<ExtractedMedia | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [backendUrl, setBackendUrl] = useState<string>(CLOUD_EXTRACT_URL);
+
+  useEffect(() => {
+    fetch(`${CLOUD_API_BASE}/`).catch(() => {});
+  }, []);
 
   const handleExtract = async (e: React.FormEvent) => {
     e.preventDefault();

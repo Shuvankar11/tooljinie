@@ -9,6 +9,9 @@ import os
 import re
 import json
 import time
+import socket
+import subprocess
+import concurrent.futures
 import tempfile
 import urllib.request
 import urllib.error
@@ -581,7 +584,16 @@ def download_media_with_ytdlp(video_id_or_url: str, quality: str = "1080p", form
             'preferredquality': '192',
         }]
 
-    info, prep_file = run_ytdlp_with_strategies(target_url, ydl_opts, download=True)
+    try:
+        info, prep_file = run_ytdlp_with_strategies(target_url, ydl_opts, download=True)
+    except Exception as ytdlp_err:
+        if yt_id:
+            logger.warning(f"yt-dlp download failed for {yt_id}, falling back to Invidious/FFmpeg: {ytdlp_err}")
+            inv_res = download_via_invidious(yt_id, quality, out_base, is_audio)
+            if inv_res:
+                return inv_res
+        raise
+
     title = (info or {}).get('title') or "video"
 
     saved_file = None
@@ -684,68 +696,299 @@ def fallback_youtube_piped(video_id: str) -> Optional[ExtractResponse]:
             continue
     return None
 
-def fallback_youtube_invidious(video_id: str) -> Optional[ExtractResponse]:
-    """Fallback resolver using public Invidious instances."""
-    instances = [
+_INVIDIOUS_INSTANCES_CACHE = {"ts": 0.0, "urls": []}
+_INVIDIOUS_VIDEO_CACHE = {}
+
+
+def get_invidious_instances() -> List[str]:
+    """Returns prioritized Invidious HTTPS instances, refreshing from api.invidious.io every 15m."""
+    base_list = [
+        "https://yt.chocolatemoo53.com",
         "https://inv.nadeko.net",
-        "https://yewtu.be",
-        "https://invidious.drgns.space",
-        "https://iv.ggtyler.dev",
-        "https://invidious.projectsegfau.lt"
+        "https://invidious.nerdvpn.de",
+        "https://invidious.tiekoetter.com",
     ]
-    for instance in instances:
+    now = time.time()
+    if now - _INVIDIOUS_INSTANCES_CACHE["ts"] < 900 and _INVIDIOUS_INSTANCES_CACHE["urls"]:
+        merged = list(dict.fromkeys(base_list + _INVIDIOUS_INSTANCES_CACHE["urls"]))
+        return merged
+
+    discovered: List[str] = []
+    try:
+        req = urllib.request.Request(
+            "https://api.invidious.io/instances.json",
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            if resp.status == 200:
+                entries = json.loads(resp.read().decode("utf-8"))
+                for item in entries:
+                    if isinstance(item, list) and len(item) >= 2 and isinstance(item[1], dict):
+                        meta = item[1]
+                        uri = meta.get("uri")
+                        if uri and meta.get("type") == "https":
+                            discovered.append(uri.rstrip("/"))
+                _INVIDIOUS_INSTANCES_CACHE["ts"] = now
+                _INVIDIOUS_INSTANCES_CACHE["urls"] = discovered[:8]
+    except Exception as e:
+        logger.warning(f"Could not refresh api.invidious.io instances: {e}")
+
+    return list(dict.fromkeys(base_list + _INVIDIOUS_INSTANCES_CACHE["urls"]))
+
+
+def parse_invidious_height(item: dict) -> int:
+    ql = str(item.get("qualityLabel") or item.get("resolution") or "")
+    m = re.search(r"(\d{3,4})p", ql)
+    if m:
+        return int(m.group(1))
+    res = str(item.get("resolution") or "")
+    m2 = re.search(r"x(\d{3,4})", res)
+    return int(m2.group(1)) if m2 else 0
+
+
+def fetch_invidious_raw(video_id: str) -> Optional[dict]:
+    """Fetches and caches raw video metadata + stream URLs from working Invidious instances."""
+    cached = _INVIDIOUS_VIDEO_CACHE.get(video_id)
+    if cached and (time.time() - cached["ts"] < 600):
+        return cached["data"]
+
+    for instance in get_invidious_instances():
         try:
             api_url = f"{instance}/api/v1/videos/{video_id}"
             req = urllib.request.Request(
                 api_url,
                 headers={
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                    'Accept': 'application/json'
-                }
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "Accept": "application/json",
+                },
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=6) as resp:
                 if resp.status == 200:
-                    raw_data = resp.read().decode('utf-8')
-                    data = json.loads(raw_data)
-                    title = data.get("title") or "YouTube Video"
-                    thumbnails = data.get("videoThumbnails") or []
-                    thumb = thumbnails[-1].get("url") if thumbnails else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
-                    duration = data.get("lengthSeconds")
-
-                    formats: List[FormatInfo] = []
-                    for f in data.get("formatStreams") or []:
-                        f_url = f.get("url")
-                        if f_url:
-                            quality = f.get("qualityLabel") or f.get("resolution") or "Standard"
-                            formats.append(
-                                FormatInfo(
-                                    format_id=str(f.get("itag") or "prog"),
-                                    format_note=quality,
-                                    ext=f.get("container") or "mp4",
-                                    resolution=quality,
-                                    url=f_url,
-                                    download_url=f"/api/download?video_id={video_id}&quality={quality}&title={urllib.parse.quote(title)}&url={urllib.parse.quote(f_url)}",
-                                    has_video=True,
-                                    has_audio=True
-                                )
-                            )
-                    if formats:
-                        return ExtractResponse(
-                            success=True,
-                            title=title,
-                            thumbnail=thumb,
-                            video_url=formats[0].url,
-                            download_url=f"/api/download?video_id={video_id}&quality=1080p&title={urllib.parse.quote(title)}",
-                            audio_url=None,
-                            duration=duration,
-                            platform="YouTube (Invidious Gateway)",
-                            videoId=video_id,
-                            formats=formats[:10]
-                        )
+                    data = json.loads(resp.read().decode("utf-8"))
+                    if (data.get("formatStreams") or data.get("adaptiveFormats")) and not data.get("error"):
+                        _INVIDIOUS_VIDEO_CACHE[video_id] = {"ts": time.time(), "data": data}
+                        return data
         except Exception as e:
             logger.warning(f"Invidious instance {instance} failed: {e}")
             continue
     return None
+
+
+def download_stream_to_file(url: str, dest_path: str) -> None:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp, open(dest_path, "wb") as out_f:
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            out_f.write(chunk)
+
+
+def download_via_invidious(video_id: str, quality: str, out_base: str, is_audio: bool) -> Optional[dict]:
+    """Downloads adaptive streams via Invidious and merges/transcodes locally with FFmpeg."""
+    data = fetch_invidious_raw(video_id)
+    if not data:
+        return None
+
+    title = data.get("title") or "YouTube Video"
+    adap = [a for a in (data.get("adaptiveFormats") or []) if a.get("url")]
+    prog = [p for p in (data.get("formatStreams") or []) if p.get("url")]
+
+    audio_candidates = [a for a in adap if "audio/" in (a.get("type") or "").lower()]
+    audio_candidates.sort(
+        key=lambda a: (
+            1 if "audio/mp4" in (a.get("type") or "").lower() else 0,
+            int(a.get("bitrate") or 0),
+        ),
+        reverse=True,
+    )
+
+    tmp_video = f"{out_base}_v.tmp"
+    tmp_audio = f"{out_base}_a.tmp"
+    try:
+        if is_audio:
+            if not audio_candidates:
+                return None
+            download_stream_to_file(audio_candidates[0]["url"], tmp_audio)
+            final_mp3 = f"{out_base}.mp3"
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", tmp_audio, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", final_mp3],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            return {
+                "file_path": final_mp3,
+                "title": title,
+                "ext": "mp3",
+                "size": os.path.getsize(final_mp3),
+                "from_cache": False,
+            }
+
+        target_match = re.search(r"(\d{3,4})", quality or "")
+        target_h = 2160 if "4k" in (quality or "").lower() else (int(target_match.group(1)) if target_match else 1080)
+
+        video_candidates = [v for v in adap if "video/" in (v.get("type") or "").lower()]
+        eligible = [v for v in video_candidates if 0 < parse_invidious_height(v) <= target_h]
+        pool = eligible or video_candidates
+        pool.sort(
+            key=lambda v: (
+                parse_invidious_height(v),
+                1 if "video/mp4" in (v.get("type") or "").lower() else 0,
+                int(v.get("bitrate") or 0),
+            ),
+            reverse=True,
+        )
+
+        final_mp4 = f"{out_base}.mp4"
+        if pool and audio_candidates:
+            chosen_v = pool[0]
+            chosen_a = audio_candidates[0]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                fv = ex.submit(download_stream_to_file, chosen_v["url"], tmp_video)
+                fa = ex.submit(download_stream_to_file, chosen_a["url"], tmp_audio)
+                fv.result()
+                fa.result()
+
+            is_mp4_v = "video/mp4" in (chosen_v.get("type") or "").lower()
+            vcodec_args = ["-c:v", "copy"] if is_mp4_v else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", tmp_video, "-i", tmp_audio, *vcodec_args, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", final_mp4],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            return {
+                "file_path": final_mp4,
+                "title": title,
+                "ext": "mp4",
+                "size": os.path.getsize(final_mp4),
+                "from_cache": False,
+            }
+
+        if prog:
+            download_stream_to_file(prog[0]["url"], final_mp4)
+            return {
+                "file_path": final_mp4,
+                "title": title,
+                "ext": "mp4",
+                "size": os.path.getsize(final_mp4),
+                "from_cache": False,
+            }
+    except Exception as e:
+        logger.warning(f"Invidious download/mux failed for {video_id}: {e}")
+    finally:
+        for p in (tmp_video, tmp_audio):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+    return None
+
+
+def fallback_youtube_invidious(video_id: str) -> Optional[ExtractResponse]:
+    """Fallback resolver using live Invidious instances (supports both progressive & adaptive HD)."""
+    data = fetch_invidious_raw(video_id)
+    if not data:
+        return None
+
+    title = data.get("title") or "YouTube Video"
+    thumbnails = data.get("videoThumbnails") or []
+    thumb = thumbnails[-1].get("url") if thumbnails else f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg"
+    duration = data.get("lengthSeconds")
+
+    by_height = {}
+    for f in data.get("formatStreams") or []:
+        f_url = f.get("url")
+        if not f_url:
+            continue
+        h = parse_invidious_height(f) or 360
+        quality = f.get("qualityLabel") or f"{h}p"
+        by_height[h] = FormatInfo(
+            format_id=str(f.get("itag") or "prog"),
+            format_note=f"{quality} (Video + Song)",
+            ext=f.get("container") or "mp4",
+            resolution=f"{h}p MP4",
+            url=f_url,
+            download_url=f"/api/download?video_id={video_id}&quality={h}p&title={urllib.parse.quote(title)}",
+            has_video=True,
+            has_audio=True,
+        )
+
+    for a in data.get("adaptiveFormats") or []:
+        f_url = a.get("url")
+        mime = (a.get("type") or "").lower()
+        if not f_url or "video/" not in mime:
+            continue
+        h = parse_invidious_height(a)
+        if h < 240:
+            continue
+        is_mp4 = "video/mp4" in mime
+        if h not in by_height or (is_mp4 and by_height[h].ext != "mp4"):
+            by_height[h] = FormatInfo(
+                format_id=str(a.get("itag") or ""),
+                format_note=f"{h}p {'Full HD ' if h >= 1080 else ''}(Video + Audio MP4)",
+                ext="mp4" if is_mp4 else "webm",
+                resolution=f"{h}p",
+                url=f_url,
+                download_url=f"/api/download?video_id={video_id}&quality={h}p&title={urllib.parse.quote(title)}",
+                has_video=True,
+                has_audio=True,
+            )
+
+    formats: List[FormatInfo] = [by_height[h] for h in sorted(by_height.keys(), reverse=True)]
+
+    audio_streams = [
+        a for a in (data.get("adaptiveFormats") or [])
+        if a.get("url") and "audio/" in (a.get("type") or "").lower()
+    ]
+    audio_streams.sort(
+        key=lambda a: (1 if "audio/mp4" in (a.get("type") or "").lower() else 0, int(a.get("bitrate") or 0)),
+        reverse=True,
+    )
+    if audio_streams:
+        formats.append(
+            FormatInfo(
+                format_id="audio",
+                format_note="MP3 Audio (High Quality)",
+                ext="mp3",
+                resolution="Audio",
+                url=audio_streams[0]["url"],
+                download_url=f"/api/download?video_id={video_id}&quality=audio&title={urllib.parse.quote(title)}",
+                has_video=False,
+                has_audio=True,
+            )
+        )
+
+    if not formats:
+        return None
+
+    return ExtractResponse(
+        success=True,
+        title=title,
+        thumbnail=thumb,
+        video_url=formats[0].url,
+        download_url=f"/api/download?video_id={video_id}&quality=1080p&title={urllib.parse.quote(title)}",
+        audio_url=audio_streams[0]["url"] if audio_streams else None,
+        duration=duration,
+        platform="YouTube (Invidious Gateway)",
+        videoId=video_id,
+        formats=formats[:10],
+    )
+
+def is_pot_server_listening() -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", 4416), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
 
 @app.get("/")
 def read_root():
@@ -756,12 +999,13 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.3.0",
+        "version": "2.4.0",
         "cookies_detected": bool(cookie_file),
-        "pot_provider_active": os.path.exists("/opt/bgutil/build/main.js"),
+        "pot_provider_active": is_pot_server_listening(),
+        "pot_script_present": os.path.exists("/opt/bgutil/build/main.js"),
         "gemini_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
         "cookie_warning": "YOUTUBE_COOKIES contains only comment header lines. Please export cookies while viewing youtube.com." if has_empty_header else None,
-        "mode": "Full-Speed Multi-Threaded Extraction with PO-Token & InnerTube Strategies"
+        "mode": "Full-Speed Multi-Threaded Extraction with PO-Token, Invidious & InnerTube Strategies"
     }
 
 @app.post("/api/prepare-download")
@@ -993,6 +1237,7 @@ def extract_media_url(payload: ExtractRequest):
         'no_warnings': True,
         'extract_flat': False,
         'noplaylist': True,
+        'socket_timeout': 8,
         'format': 'bestvideo*+bestaudio/best',
         'http_headers': {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
@@ -1179,13 +1424,20 @@ def extract_media_url(payload: ExtractRequest):
 
         raise HTTPException(status_code=404, detail="Could not extract metadata for this URL.")
 
-    except yt_dlp.utils.DownloadError as e:
+    except HTTPException:
+        raise
+    except Exception as e:
         err_msg = str(e)
-        logger.error(f"yt-dlp DownloadError: {err_msg}")
+        logger.error(f"Extraction error: {err_msg}")
 
         yt_id = extract_youtube_id(url)
         if yt_id:
-            logger.info(f"YouTube URL detected ({yt_id}). Attempting InnerTube, Piped & Invidious fallbacks...")
+            logger.info(f"YouTube URL detected ({yt_id}). Attempting Invidious, InnerTube & Piped fallbacks...")
+            invidious_res = fallback_youtube_invidious(yt_id)
+            if invidious_res:
+                logger.info("Invidious fallback succeeded!")
+                return invidious_res
+
             innertube_res = fallback_youtube_innertube(yt_id)
             if innertube_res:
                 logger.info("InnerTube fallback succeeded!")
@@ -1195,11 +1447,6 @@ def extract_media_url(payload: ExtractRequest):
             if piped_res:
                 logger.info("Piped fallback succeeded!")
                 return piped_res
-
-            invidious_res = fallback_youtube_invidious(yt_id)
-            if invidious_res:
-                logger.info("Invidious fallback succeeded!")
-                return invidious_res
 
             cobalt_url = fetch_cobalt_stream(target_url)
             if cobalt_url:
@@ -1228,11 +1475,8 @@ def extract_media_url(payload: ExtractRequest):
                     ]
                 )
 
-        raise HTTPException(status_code=400, detail=f"Failed to extract URL: {err_msg}")
-
-    except Exception as e:
-        logger.error(f"Unexpected extraction error: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Internal extraction error: {str(e)}")
+        status = 400 if isinstance(e, yt_dlp.utils.DownloadError) else 500
+        raise HTTPException(status_code=status, detail=f"Failed to extract URL: {err_msg}")
 
 ALLOWED_GEMINI_MODELS = {"gemini-2.0-flash", "gemini-2.5-flash"}
 

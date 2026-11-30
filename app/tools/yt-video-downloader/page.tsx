@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Youtube,
   ArrowLeft,
@@ -74,6 +74,11 @@ export default function YtVideoDownloaderPage() {
 
   const cloudExtractUrl = CLOUD_EXTRACT_URL;
   const cloudApiBase = CLOUD_API_BASE;
+
+  useEffect(() => {
+    // Wake up Render free-tier backend as soon as user opens the tool page
+    fetch(`${cloudApiBase}/`).catch(() => {});
+  }, [cloudApiBase]);
 
   const fetchWithTimeout = async (
     targetUrl: string,
@@ -254,6 +259,9 @@ export default function YtVideoDownloaderPage() {
 
       // 3. 24/7 Cloud Extractor Backend (Render)
       setLoadingHint('Connecting to Cloud Extractor...');
+      const coldStartHintTimer = setTimeout(() => {
+        setLoadingHint('Waking up cloud server & fetching HD streams (up to ~45s)...');
+      }, 6000);
       let cloudErrorDetail: string | null = null;
       try {
         const cloudRes = await fetchWithTimeout(
@@ -263,7 +271,7 @@ export default function YtVideoDownloaderPage() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ url: cleanUrl }),
           },
-          45000
+          110000
         );
         const cData = await cloudRes.json().catch(() => null);
         if (cloudRes.ok && cData?.video_url) {
@@ -276,6 +284,8 @@ export default function YtVideoDownloaderPage() {
         }
       } catch {
         cloudErrorDetail = 'Cloud extractor timed out or could not be reached.';
+      } finally {
+        clearTimeout(coldStartHintTimer);
       }
 
       throw new Error(
