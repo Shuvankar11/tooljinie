@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import Link from 'next/link';
 import { CLOUD_API_BASE, CLOUD_EXTRACT_URL, IS_STATIC_EXPORT } from '@/lib/backend-config';
+import { extractViaBrowserInvidious } from '@/lib/browser-invidious';
 
 interface FormatItem {
   format_id?: string;
@@ -28,6 +29,7 @@ interface FormatItem {
   filesize_approx?: number;
   has_video: boolean;
   has_audio: boolean;
+  is_progressive?: boolean;
 }
 
 interface ExtractedMedia {
@@ -135,34 +137,73 @@ export default function YtVideoDownloaderPage() {
       }
 
       const activeBase = engineMode === 'local-python' ? 'http://localhost:8000' : cloudApiBase;
-      const res = await fetchWithTimeout(
-        `${activeBase}/api/prepare-download`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            url: url.trim(),
-            quality,
-            format_id: formatId,
-            title: extractedData?.title,
-          }),
-        },
-        120000
-      );
+      const isAudio =
+        quality.toLowerCase().includes('audio') ||
+        (formatId || '').toLowerCase().includes('audio');
 
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.download_url) {
-        throw new Error(
-          data?.detail || 'Cloud extractor could not download this video right now.'
+      const matchedFormat =
+        extractedData?.formats.find(
+          (f) =>
+            (formatId && f.format_id === formatId) ||
+            (isAudio ? !f.has_video && f.has_audio : f.has_video && f.resolution === quality)
+        ) ||
+        (isAudio
+          ? extractedData?.formats.find((f) => !f.has_video && f.has_audio)
+          : extractedData?.formats.find((f) => f.has_video));
+
+      const videoStreamUrl = !isAudio ? matchedFormat?.url : undefined;
+      const audioStreamUrl =
+        extractedData?.audio_url ||
+        extractedData?.formats.find((f) => !f.has_video && f.has_audio)?.url;
+
+      const openDirectStreamFallback = (): boolean => {
+        const directUrl =
+          matchedFormat?.is_progressive || isAudio
+            ? matchedFormat?.url
+            : extractedData?.formats.find((f) => f.is_progressive)?.url || matchedFormat?.url;
+        if (!directUrl) return false;
+        setDownloadStatusMsg('✓ Direct stream link opened! Use ⋮ → Download in the player if needed.');
+        window.open(directUrl, '_blank', 'noopener,noreferrer');
+        setTimeout(() => setDownloadStatusMsg(null), 7000);
+        return true;
+      };
+
+      try {
+        const res = await fetchWithTimeout(
+          `${activeBase}/api/prepare-download`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: url.trim(),
+              quality,
+              format_id: formatId,
+              title: extractedData?.title,
+              video_stream_url: videoStreamUrl,
+              audio_stream_url: matchedFormat?.is_progressive ? undefined : audioStreamUrl,
+            }),
+          },
+          120000
         );
-      }
 
-      setDownloadStatusMsg(`✓ Ready in ${data.duration}s! Browser download started.`);
-      const finalHref = data.download_url.startsWith('http')
-        ? data.download_url
-        : `${activeBase}${data.download_url}`;
-      triggerBrowserDownload(finalHref, data.filename || `${extractedData?.title || 'video'}.mp4`);
-      setTimeout(() => setDownloadStatusMsg(null), 7000);
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.download_url) {
+          if (openDirectStreamFallback()) return;
+          throw new Error(
+            data?.detail || 'Cloud extractor could not download this video right now.'
+          );
+        }
+
+        setDownloadStatusMsg(`✓ Ready in ${data.duration}s! Browser download started.`);
+        const finalHref = data.download_url.startsWith('http')
+          ? data.download_url
+          : `${activeBase}${data.download_url}`;
+        triggerBrowserDownload(finalHref, data.filename || `${extractedData?.title || 'video'}.mp4`);
+        setTimeout(() => setDownloadStatusMsg(null), 7000);
+      } catch (cloudErr: unknown) {
+        if (openDirectStreamFallback()) return;
+        throw cloudErr;
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Download failed.';
       setDownloadStatusMsg(null);
@@ -257,33 +298,48 @@ export default function YtVideoDownloaderPage() {
         }
       }
 
-      // 3. 24/7 Cloud Extractor Backend (Render)
-      setLoadingHint('Connecting to Cloud Extractor...');
+      // 3. Parallel Cloud Extractor (Render) + Direct Browser Invidious Gateway
+      setLoadingHint('Fetching direct HD YouTube streams...');
       const coldStartHintTimer = setTimeout(() => {
-        setLoadingHint('Waking up cloud server & fetching HD streams (up to ~45s)...');
+        setLoadingHint('Waking up cloud server & checking HD gateways (up to ~30s)...');
       }, 6000);
       let cloudErrorDetail: string | null = null;
       try {
-        const cloudRes = await fetchWithTimeout(
-          cloudExtractUrl,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: cleanUrl }),
-          },
-          110000
-        );
-        const cData = await cloudRes.json().catch(() => null);
-        if (cloudRes.ok && cData?.video_url) {
-          setEngineMode('cloud-render');
-          setExtractedData(cData);
-          return;
-        }
-        if (cData?.detail) {
-          cloudErrorDetail = String(cData.detail);
-        }
+        const renderPromise: Promise<ExtractedMedia> = (async () => {
+          const cloudRes = await fetchWithTimeout(
+            cloudExtractUrl,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ url: cleanUrl }),
+            },
+            110000
+          );
+          const cData = await cloudRes.json().catch(() => null);
+          if (cloudRes.ok && cData?.video_url) {
+            return cData as ExtractedMedia;
+          }
+          if (cData?.detail) {
+            cloudErrorDetail = String(cData.detail);
+          }
+          throw new Error(cloudErrorDetail || 'Render extraction failed');
+        })();
+
+        const browserPromise: Promise<ExtractedMedia> = (async () => {
+          const bData = await extractViaBrowserInvidious(cleanUrl);
+          if (bData?.video_url) {
+            return bData;
+          }
+          throw new Error('Browser gateway extraction failed');
+        })();
+
+        const winner = await Promise.any([renderPromise, browserPromise]);
+        setEngineMode('cloud-render');
+        setExtractedData(winner);
+        return;
       } catch {
-        cloudErrorDetail = 'Cloud extractor timed out or could not be reached.';
+        cloudErrorDetail =
+          cloudErrorDetail || 'Cloud & direct gateways could not extract this video.';
       } finally {
         clearTimeout(coldStartHintTimer);
       }

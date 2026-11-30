@@ -119,6 +119,8 @@ class PrepareDownloadRequest(BaseModel):
     quality: Optional[str] = "1080p"
     format_id: Optional[str] = None
     title: Optional[str] = None
+    video_stream_url: Optional[str] = None
+    audio_stream_url: Optional[str] = None
 
 class GeminiRequest(BaseModel):
     prompt: str
@@ -784,7 +786,7 @@ def _probe_single_invidious(instance: str, video_id: str) -> Optional[dict]:
             "Accept": "application/json",
         },
     )
-    with urllib.request.urlopen(req, timeout=22) as resp:
+    with urllib.request.urlopen(req, timeout=14) as resp:
         if resp.status == 200:
             data = json.loads(resp.read().decode("utf-8"))
             if (data.get("formatStreams") or data.get("adaptiveFormats")) and not data.get("error"):
@@ -805,7 +807,7 @@ def fetch_invidious_raw(video_id: str) -> Optional[dict]:
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(instances))
     future_map = {ex.submit(_probe_single_invidious, inst, video_id): inst for inst in instances}
     try:
-        for future in concurrent.futures.as_completed(future_map, timeout=24):
+        for future in concurrent.futures.as_completed(future_map, timeout=16):
             inst = future_map[future]
             try:
                 data = future.result()
@@ -1030,6 +1032,79 @@ def fallback_youtube_invidious(video_id: str) -> Optional[ExtractResponse]:
         formats=formats[:10],
     )
 
+def is_allowed_googlevideo_url(raw_url: Optional[str]) -> bool:
+    if not raw_url or not isinstance(raw_url, str):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw_url.strip())
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme == "https" and (host == "googlevideo.com" or host.endswith(".googlevideo.com"))
+    except Exception:
+        return False
+
+
+def mux_direct_streams(
+    media_id: str,
+    safe_tag: str,
+    title: str,
+    video_stream_url: Optional[str],
+    audio_stream_url: Optional[str],
+    is_audio: bool,
+) -> Optional[dict]:
+    """Downloads pre-extracted googlevideo streams and muxes/transcodes cleanly via FFmpeg."""
+    out_base = os.path.join(CACHE_DIR, f"{media_id}_{safe_tag}")
+    tmp_video = f"{out_base}_dv.tmp"
+    tmp_audio = f"{out_base}_da.tmp"
+    try:
+        if is_audio:
+            if not is_allowed_googlevideo_url(audio_stream_url):
+                return None
+            final_mp3 = f"{out_base}.mp3"
+            if os.path.exists(final_mp3) and os.path.getsize(final_mp3) > 50000:
+                return {"file_path": final_mp3, "title": title, "ext": "mp3", "size": os.path.getsize(final_mp3), "from_cache": True}
+            download_stream_to_file(audio_stream_url, tmp_audio)
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", tmp_audio, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", final_mp3],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            return {"file_path": final_mp3, "title": title, "ext": "mp3", "size": os.path.getsize(final_mp3), "from_cache": False}
+
+        if not is_allowed_googlevideo_url(video_stream_url):
+            return None
+        final_mp4 = f"{out_base}.mp4"
+        if os.path.exists(final_mp4) and os.path.getsize(final_mp4) > 50000:
+            return {"file_path": final_mp4, "title": title, "ext": "mp4", "size": os.path.getsize(final_mp4), "from_cache": True}
+
+        if is_allowed_googlevideo_url(audio_stream_url) and audio_stream_url != video_stream_url:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                fv = ex.submit(download_stream_to_file, video_stream_url, tmp_video)
+                fa = ex.submit(download_stream_to_file, audio_stream_url, tmp_audio)
+                fv.result()
+                fa.result()
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", tmp_video, "-i", tmp_audio, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", final_mp4],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        else:
+            download_stream_to_file(video_stream_url, final_mp4)
+
+        return {"file_path": final_mp4, "title": title, "ext": "mp4", "size": os.path.getsize(final_mp4), "from_cache": False}
+    except Exception as e:
+        logger.warning(f"Direct stream muxing failed for {media_id}: {e}")
+        return None
+    finally:
+        for p in (tmp_video, tmp_audio):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+
 def is_pot_server_listening() -> bool:
     try:
         with socket.create_connection(("127.0.0.1", 4416), timeout=0.4):
@@ -1043,17 +1118,25 @@ def read_root():
     cookie_file = find_cookie_file()
     raw_cookie_env = os.environ.get("YOUTUBE_COOKIES") or os.environ.get("COOKIE_CONTENT") or ""
     has_empty_header = bool(raw_cookie_env and not cookie_file)
+    bgutil_log = None
+    if os.path.exists("/tmp/bgutil.log"):
+        try:
+            with open("/tmp/bgutil.log", "r", encoding="utf-8", errors="ignore") as f:
+                bgutil_log = f.read()[-300:].strip()
+        except Exception:
+            pass
     return {
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.5.0",
+        "version": "2.6.0",
         "cookies_detected": bool(cookie_file),
         "pot_provider_active": is_pot_server_listening(),
         "pot_script_present": os.path.exists("/opt/bgutil/build/main.js"),
+        "pot_log_tail": bgutil_log,
         "gemini_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
         "cookie_warning": "YOUTUBE_COOKIES contains only comment header lines. Please export cookies while viewing youtube.com." if has_empty_header else None,
-        "mode": "Full-Speed Multi-Threaded Extraction with PO-Token, Invidious & InnerTube Strategies"
+        "mode": "Full-Speed Multi-Threaded Extraction with PO-Token, Direct Mux & Invidious Strategies"
     }
 
 @app.post("/api/prepare-download")
@@ -1073,7 +1156,21 @@ def prepare_download(payload: PrepareDownloadRequest):
 
     start_time = time.time()
     try:
-        result = download_media_with_ytdlp(target_url, payload.quality or "1080p", payload.format_id)
+        result = None
+        if payload.video_stream_url or payload.audio_stream_url:
+            media_id = yt_id or re.sub(r'[^a-zA-Z0-9]', '', raw_url)[:20]
+            q_slug = re.sub(r'[^a-zA-Z0-9]', '', (payload.quality or "1080p").lower())[:12] or "best"
+            result = mux_direct_streams(
+                media_id=media_id,
+                safe_tag=q_slug,
+                title=payload.title or "YouTube Video",
+                video_stream_url=payload.video_stream_url,
+                audio_stream_url=payload.audio_stream_url,
+                is_audio=is_audio,
+            )
+
+        if not result:
+            result = download_media_with_ytdlp(target_url, payload.quality or "1080p", payload.format_id)
         elapsed = round(time.time() - start_time, 2)
         base_name = os.path.basename(result["file_path"])
         safe_title = re.sub(r'[\\/*?:"<>|]', "", payload.title or result.get("title") or "video").strip() or "video"

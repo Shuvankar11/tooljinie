@@ -1,0 +1,226 @@
+export interface BrowserFormatItem {
+  format_id?: string;
+  format_note?: string;
+  ext?: string;
+  resolution?: string;
+  url: string;
+  download_url?: string;
+  filesize_approx?: number;
+  has_video: boolean;
+  has_audio: boolean;
+  is_progressive?: boolean;
+}
+
+export interface BrowserExtractedMedia {
+  success: boolean;
+  title: string;
+  thumbnail?: string;
+  video_url: string;
+  download_url?: string;
+  audio_url?: string;
+  duration?: number;
+  platform?: string;
+  videoId?: string;
+  formats: BrowserFormatItem[];
+}
+
+interface InvidiousStreamRaw {
+  itag?: string | number;
+  type?: string;
+  container?: string;
+  qualityLabel?: string;
+  resolution?: string;
+  bitrate?: string | number;
+  clen?: string | number;
+  url?: string;
+}
+
+interface InvidiousVideoPayload {
+  title?: string;
+  lengthSeconds?: number;
+  videoThumbnails?: Array<{ url?: string }>;
+  formatStreams?: InvidiousStreamRaw[];
+  adaptiveFormats?: InvidiousStreamRaw[];
+  error?: string;
+}
+
+export function extractYouTubeVideoId(rawUrl: string): string | null {
+  const match = rawUrl
+    .trim()
+    .match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{11})/i);
+  return match?.[1] ?? null;
+}
+
+function parseHeight(item: InvidiousStreamRaw): number {
+  const ql = String(item.qualityLabel || item.resolution || '');
+  const m = ql.match(/(\d{3,4})p/i);
+  if (m) return Number(m[1]);
+  const m2 = String(item.resolution || '').match(/x(\d{3,4})/i);
+  return m2 ? Number(m2[1]) : 0;
+}
+
+async function fetchWithAbort(url: string, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeInvidiousInstance(
+  baseUrl: string,
+  videoId: string,
+  timeoutMs = 18000
+): Promise<InvidiousVideoPayload | null> {
+  try {
+    const res = await fetchWithAbort(`${baseUrl.replace(/\/$/, '')}/api/v1/videos/${videoId}`, timeoutMs);
+    if (!res.ok) return null;
+    const data = (await res.json()) as InvidiousVideoPayload;
+    if (data && !data.error && ((data.formatStreams?.length || 0) > 0 || (data.adaptiveFormats?.length || 0) > 0)) {
+      return data;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function discoverInvidiousInstances(): Promise<string[]> {
+  const known = ['https://yt.chocolatemoo53.com'];
+  try {
+    const res = await fetchWithAbort('https://api.invidious.io/instances.json', 5000);
+    if (!res.ok) return known;
+    const entries = (await res.json()) as Array<[string, { type?: string; uri?: string }]>;
+    for (const entry of entries.slice(0, 12)) {
+      const uri = entry?.[1]?.uri;
+      if (uri && entry?.[1]?.type === 'https') {
+        const clean = uri.replace(/\/$/, '');
+        if (!known.includes(clean)) known.push(clean);
+      }
+    }
+  } catch {
+    // Keep known primary instance
+  }
+  return known.slice(0, 6);
+}
+
+/**
+ * Queries CORS-enabled Invidious gateways directly from the user's browser,
+ * avoiding datacenter IP bot-blocks on cloud servers.
+ */
+export async function extractViaBrowserInvidious(rawUrl: string): Promise<BrowserExtractedMedia | null> {
+  const videoId = extractYouTubeVideoId(rawUrl);
+  if (!videoId) return null;
+
+  let payload = await probeInvidiousInstance('https://yt.chocolatemoo53.com', videoId, 20000);
+
+  if (!payload) {
+    const extraInstances = (await discoverInvidiousInstances()).filter(
+      (u) => u !== 'https://yt.chocolatemoo53.com'
+    );
+    if (extraInstances.length > 0) {
+      try {
+        payload = await Promise.any(
+          extraInstances.map(async (inst) => {
+            const res = await probeInvidiousInstance(inst, videoId, 12000);
+            if (!res) throw new Error('Empty Invidious response');
+            return res;
+          })
+        );
+      } catch {
+        payload = null;
+      }
+    }
+  }
+
+  if (!payload) return null;
+
+  const title = payload.title || 'YouTube Video';
+  const thumbs = payload.videoThumbnails || [];
+  const thumbnail =
+    thumbs[thumbs.length - 1]?.url || `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
+
+  const byHeight = new Map<number, BrowserFormatItem>();
+
+  for (const f of payload.formatStreams || []) {
+    if (!f.url) continue;
+    const h = parseHeight(f) || 360;
+    byHeight.set(h, {
+      format_id: String(f.itag || 'prog'),
+      format_note: `${f.qualityLabel || `${h}p`} (Video + Song)`,
+      ext: f.container || 'mp4',
+      resolution: `${h}p MP4`,
+      url: f.url,
+      filesize_approx: f.clen ? Number(f.clen) : undefined,
+      has_video: true,
+      has_audio: true,
+      is_progressive: true,
+    });
+  }
+
+  for (const a of payload.adaptiveFormats || []) {
+    if (!a.url) continue;
+    const mime = (a.type || '').toLowerCase();
+    if (!mime.includes('video/')) continue;
+    const h = parseHeight(a);
+    if (h < 240) continue;
+    const isMp4 = mime.includes('video/mp4');
+    const existing = byHeight.get(h);
+    if (!existing || (isMp4 && existing.ext !== 'mp4')) {
+      byHeight.set(h, {
+        format_id: String(a.itag || ''),
+        format_note: `${h}p ${h >= 1080 ? 'Full HD ' : ''}(Video + Audio MP4)`,
+        ext: isMp4 ? 'mp4' : 'webm',
+        resolution: `${h}p`,
+        url: a.url,
+        filesize_approx: a.clen ? Number(a.clen) : undefined,
+        has_video: true,
+        has_audio: true,
+      });
+    }
+  }
+
+  const videoFormats = Array.from(byHeight.entries())
+    .sort((a, b) => b[0] - a[0])
+    .map(([, item]) => item);
+
+  const audioStreams = (payload.adaptiveFormats || [])
+    .filter((a) => a.url && (a.type || '').toLowerCase().includes('audio/'))
+    .sort((a, b) => {
+      const aMp4 = (a.type || '').toLowerCase().includes('audio/mp4') ? 1 : 0;
+      const bMp4 = (b.type || '').toLowerCase().includes('audio/mp4') ? 1 : 0;
+      if (aMp4 !== bMp4) return bMp4 - aMp4;
+      return Number(b.bitrate || 0) - Number(a.bitrate || 0);
+    });
+
+  const bestAudio = audioStreams[0];
+  const formats: BrowserFormatItem[] = [...videoFormats];
+  if (bestAudio?.url) {
+    formats.push({
+      format_id: 'audio',
+      format_note: 'MP3 Audio (High Quality)',
+      ext: 'mp3',
+      resolution: 'Audio',
+      url: bestAudio.url,
+      filesize_approx: bestAudio.clen ? Number(bestAudio.clen) : undefined,
+      has_video: false,
+      has_audio: true,
+    });
+  }
+
+  if (formats.length === 0) return null;
+
+  return {
+    success: true,
+    title,
+    thumbnail,
+    video_url: formats[0].url,
+    audio_url: bestAudio?.url,
+    duration: payload.lengthSeconds,
+    platform: 'YouTube (Direct Browser Gateway)',
+    videoId,
+    formats: formats.slice(0, 10),
+  };
+}
