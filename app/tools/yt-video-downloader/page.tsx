@@ -192,10 +192,11 @@ export default function YtVideoDownloaderPage() {
       }
 
       const openDirectStreamFallback = (): boolean => {
+        // Never silently open a video-only stream without audio when user requested Video + Song
         const directUrl =
           matchedFormat?.is_progressive || isAudio
             ? matchedFormat?.url
-            : extractedData?.formats.find((f) => f.is_progressive)?.url || matchedFormat?.url;
+            : extractedData?.formats.find((f) => f.is_progressive)?.url;
         if (!directUrl) return false;
         setDownloadStatusMsg('✓ Direct stream link opened! Use ⋮ → Download in the player if needed.');
         window.open(directUrl, '_blank', 'noopener,noreferrer');

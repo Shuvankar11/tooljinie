@@ -23,11 +23,30 @@ async function getBrowserFFmpeg(onStatus?: (msg: string) => void): Promise<FFmpe
     ]);
 
     const ffmpeg = new FFmpeg();
-    const coreBase = 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd';
-    await ffmpeg.load({
-      coreURL: await toBlobURL(`${coreBase}/ffmpeg-core.js`, 'text/javascript'),
-      wasmURL: await toBlobURL(`${coreBase}/ffmpeg-core.wasm`, 'application/wasm'),
-    });
+    const cdnBases = [
+      'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm',
+      'https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm',
+    ];
+
+    let loaded = false;
+    let lastLoadErr: unknown = null;
+    for (const coreBase of cdnBases) {
+      try {
+        await ffmpeg.load({
+          classWorkerURL: new URL('/ffmpeg/worker.js', window.location.origin).href,
+          coreURL: await toBlobURL(`${coreBase}/ffmpeg-core.js`, 'text/javascript'),
+          wasmURL: await toBlobURL(`${coreBase}/ffmpeg-core.wasm`, 'application/wasm'),
+        });
+        loaded = true;
+        break;
+      } catch (err) {
+        lastLoadErr = err;
+      }
+    }
+
+    if (!loaded) {
+      throw lastLoadErr instanceof Error ? lastLoadErr : new Error('Failed to load browser FFmpeg engine');
+    }
 
     ffmpegInstance = ffmpeg;
     return ffmpeg;
@@ -45,9 +64,31 @@ async function fetchStreamBytes(
   url: string,
   onProgress?: (loadedBytes: number, totalBytes: number) => void
 ): Promise<Uint8Array> {
-  const res = await fetch(url);
-  if (!res.ok) {
-    throw new Error(`Stream fetch failed (HTTP ${res.status})`);
+  const candidates = url.includes('yt-comp2.chocolatemoo53.com')
+    ? [
+        url,
+        url.replace('yt-comp2.chocolatemoo53.com', 'yt-comp4.chocolatemoo53.com'),
+        url.replace('yt-comp2.chocolatemoo53.com', 'yt-comp3.chocolatemoo53.com'),
+      ]
+    : [url];
+
+  let res: Response | null = null;
+  let lastErr: unknown = null;
+  for (const candidateUrl of candidates) {
+    try {
+      const attempt = await fetch(candidateUrl);
+      if (attempt.ok) {
+        res = attempt;
+        break;
+      }
+      lastErr = new Error(`Stream fetch failed (HTTP ${attempt.status})`);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  if (!res) {
+    throw lastErr instanceof Error ? lastErr : new Error('Stream fetch failed');
   }
 
   const totalBytes = Number(res.headers.get('content-length') || 0);
