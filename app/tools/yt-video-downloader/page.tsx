@@ -18,6 +18,7 @@ import {
 import Link from 'next/link';
 import { CLOUD_API_BASE, CLOUD_EXTRACT_URL, IS_STATIC_EXPORT } from '@/lib/backend-config';
 import { extractViaBrowserInvidious } from '@/lib/browser-invidious';
+import { downloadAudioInBrowser, muxVideoAndAudioInBrowser } from '@/lib/browser-muxer';
 
 interface FormatItem {
   format_id?: string;
@@ -25,6 +26,7 @@ interface FormatItem {
   ext?: string;
   resolution?: string;
   url: string;
+  proxy_url?: string;
   download_url?: string;
   filesize_approx?: number;
   has_video: boolean;
@@ -39,6 +41,7 @@ interface ExtractedMedia {
   video_url: string;
   download_url?: string;
   audio_url?: string;
+  audio_proxy_url?: string;
   duration?: number;
   platform?: string;
   videoId?: string;
@@ -155,6 +158,38 @@ export default function YtVideoDownloaderPage() {
       const audioStreamUrl =
         extractedData?.audio_url ||
         extractedData?.formats.find((f) => !f.has_video && f.has_audio)?.url;
+
+      // Browser-side CORS companion muxing (bypasses cloud datacenter IP blocks completely)
+      if (engineMode !== 'local-python' && matchedFormat?.proxy_url) {
+        try {
+          const muxed = isAudio
+            ? await downloadAudioInBrowser({
+                audioProxyUrl: matchedFormat.proxy_url,
+                title: extractedData?.title || 'YouTube Audio',
+                onStatus: setDownloadStatusMsg,
+              })
+            : await muxVideoAndAudioInBrowser({
+                videoProxyUrl: matchedFormat.proxy_url,
+                audioProxyUrl:
+                  extractedData?.audio_proxy_url ||
+                  extractedData?.formats.find((f) => !f.has_video && f.has_audio)?.proxy_url,
+                videoExt: matchedFormat.ext,
+                title: extractedData?.title || 'YouTube Video',
+                isProgressive: matchedFormat.is_progressive,
+                onStatus: setDownloadStatusMsg,
+              });
+
+          setDownloadStatusMsg(
+            `✓ Ready (${formatBytes(muxed.size)})! Chrome download started.`
+          );
+          triggerBrowserDownload(muxed.blobUrl, muxed.filename);
+          setTimeout(() => URL.revokeObjectURL(muxed.blobUrl), 15000);
+          setTimeout(() => setDownloadStatusMsg(null), 7000);
+          return;
+        } catch (browserMuxErr) {
+          console.warn('In-browser muxing failed, falling back to cloud extractor:', browserMuxErr);
+        }
+      }
 
       const openDirectStreamFallback = (): boolean => {
         const directUrl =

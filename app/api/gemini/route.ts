@@ -32,19 +32,34 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const selectedModel = model === 'gemini-2.0-flash' ? 'gemini-2.0-flash' : 'gemini-2.0-flash';
+    const fallbackModels = [
+      'gemini-3-flash-preview',
+      'gemini-3.1-flash-lite',
+      'gemini-3.8-flash',
+      'gemini-flash-latest',
+    ];
+    const modelsToTry =
+      typeof model === 'string' && fallbackModels.includes(model)
+        ? [model, ...fallbackModels.filter((m) => m !== model)]
+        : fallbackModels;
 
     const { GoogleGenAI } = await import('@google/genai');
     const ai = new GoogleGenAI({ apiKey });
 
-    const response = await ai.models.generateContent({
-      model: selectedModel,
-      contents: prompt.trim(),
-    });
+    let lastErr: unknown = null;
+    for (const selectedModel of modelsToTry) {
+      try {
+        const response = await ai.models.generateContent({
+          model: selectedModel,
+          contents: prompt.trim(),
+        });
+        return NextResponse.json({ result: response.text ?? '' });
+      } catch (err) {
+        lastErr = err;
+      }
+    }
 
-    const text = response.text ?? '';
-
-    return NextResponse.json({ result: text });
+    throw lastErr instanceof Error ? lastErr : new Error('All Gemini models failed');
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Unknown error occurred';
     // Log safely without exposing sensitive information

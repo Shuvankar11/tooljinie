@@ -1156,7 +1156,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.7.0",
+        "version": "2.8.0",
         "cookies_detected": bool(cookie_file),
         "pot_provider_active": is_pot_server_listening(),
         "pot_script_present": os.path.exists("/opt/bgutil/build/main.js"),
@@ -1657,11 +1657,17 @@ def extract_media_url(payload: ExtractRequest):
         status = 400 if isinstance(e, yt_dlp.utils.DownloadError) else 500
         raise HTTPException(status_code=status, detail=f"Failed to extract URL: {err_msg}")
 
-ALLOWED_GEMINI_MODELS = {"gemini-2.0-flash", "gemini-2.5-flash"}
+GEMINI_MODEL_CANDIDATES = [
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-flash-latest",
+]
+
 
 @app.post("/api/gemini")
 def generate_gemini_content(payload: GeminiRequest):
-    """Proxy Gemini API calls securely using server-side GEMINI_API_KEY."""
+    """Proxy Gemini API calls securely using server-side GEMINI_API_KEY with model fallback."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return JSONResponse(
@@ -1675,39 +1681,50 @@ def generate_gemini_content(payload: GeminiRequest):
     if len(prompt) > 10000:
         return JSONResponse(status_code=400, content={"error": "Prompt is too long. Maximum 10,000 characters."})
 
-    selected_model = payload.model if payload.model in ALLOWED_GEMINI_MODELS else "gemini-2.0-flash"
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{selected_model}:generateContent"
+    models_to_try = list(GEMINI_MODEL_CANDIDATES)
+    if payload.model in GEMINI_MODEL_CANDIDATES:
+        models_to_try.remove(payload.model)
+        models_to_try.insert(0, payload.model)
+
     req_body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8")
+    last_err = "AI request failed"
 
-    req = urllib.request.Request(
-        endpoint,
-        data=req_body,
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
-        },
-        method="POST",
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        candidates = data.get("candidates") or []
-        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
-        text = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
-        return {"result": text}
-    except urllib.error.HTTPError as e:
-        err_detail = f"HTTP {e.code}"
+    for selected_model in models_to_try:
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{selected_model}:generateContent"
+        req = urllib.request.Request(
+            endpoint,
+            data=req_body,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            },
+            method="POST",
+        )
         try:
-            err_json = json.loads(e.read().decode("utf-8"))
-            err_detail = err_json.get("error", {}).get("message") or err_detail
-        except Exception:
-            pass
-        logger.error(f"Gemini upstream HTTP error: {e.code}")
-        return JSONResponse(status_code=500, content={"error": f"AI request failed: {err_detail}"})
-    except Exception as e:
-        logger.error("Gemini proxy request error occurred")
-        return JSONResponse(status_code=500, content={"error": f"AI request failed: {str(e)}"})
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            candidates = data.get("candidates") or []
+            parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+            text = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
+            return {"result": text}
+        except urllib.error.HTTPError as e:
+            err_detail = f"HTTP {e.code}"
+            try:
+                err_json = json.loads(e.read().decode("utf-8"))
+                err_detail = err_json.get("error", {}).get("message") or err_detail
+            except Exception:
+                pass
+            last_err = f"AI request failed: {err_detail}"
+            logger.warning(f"Gemini model {selected_model} failed ({e.code}); trying fallback if retryable")
+            if e.code in (404, 429, 500, 503):
+                continue
+            return JSONResponse(status_code=500, content={"error": last_err})
+        except Exception as e:
+            last_err = f"AI request failed: {str(e)}"
+            logger.error("Gemini proxy request error occurred")
+            continue
+
+    return JSONResponse(status_code=500, content={"error": last_err})
 
 if __name__ == "__main__":
     import uvicorn

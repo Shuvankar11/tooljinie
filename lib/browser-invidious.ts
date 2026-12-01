@@ -4,6 +4,7 @@ export interface BrowserFormatItem {
   ext?: string;
   resolution?: string;
   url: string;
+  proxy_url?: string;
   download_url?: string;
   filesize_approx?: number;
   has_video: boolean;
@@ -18,6 +19,7 @@ export interface BrowserExtractedMedia {
   video_url: string;
   download_url?: string;
   audio_url?: string;
+  audio_proxy_url?: string;
   duration?: number;
   platform?: string;
   videoId?: string;
@@ -59,6 +61,12 @@ function parseHeight(item: InvidiousStreamRaw): number {
   return m2 ? Number(m2[1]) : 0;
 }
 
+function buildCompanionProxyUrl(instanceBase: string, videoId: string, itag?: string | number): string | undefined {
+  const cleanItag = String(itag || '').trim();
+  if (!/^\d{1,4}$/.test(cleanItag)) return undefined;
+  return `${instanceBase.replace(/\/$/, '')}/latest_version?id=${encodeURIComponent(videoId)}&itag=${cleanItag}&local=true`;
+}
+
 async function fetchWithAbort(url: string, timeoutMs: number): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -73,13 +81,14 @@ async function probeInvidiousInstance(
   baseUrl: string,
   videoId: string,
   timeoutMs = 18000
-): Promise<InvidiousVideoPayload | null> {
+): Promise<{ instanceBase: string; payload: InvidiousVideoPayload } | null> {
   try {
-    const res = await fetchWithAbort(`${baseUrl.replace(/\/$/, '')}/api/v1/videos/${videoId}`, timeoutMs);
+    const cleanBase = baseUrl.replace(/\/$/, '');
+    const res = await fetchWithAbort(`${cleanBase}/api/v1/videos/${videoId}`, timeoutMs);
     if (!res.ok) return null;
     const data = (await res.json()) as InvidiousVideoPayload;
     if (data && !data.error && ((data.formatStreams?.length || 0) > 0 || (data.adaptiveFormats?.length || 0) > 0)) {
-      return data;
+      return { instanceBase: cleanBase, payload: data };
     }
     return null;
   } catch {
@@ -108,21 +117,21 @@ async function discoverInvidiousInstances(): Promise<string[]> {
 
 /**
  * Queries CORS-enabled Invidious gateways directly from the user's browser,
- * avoiding datacenter IP bot-blocks on cloud servers.
+ * returning both CDN URLs and CORS-enabled companion proxy URLs for browser-side muxing.
  */
 export async function extractViaBrowserInvidious(rawUrl: string): Promise<BrowserExtractedMedia | null> {
   const videoId = extractYouTubeVideoId(rawUrl);
   if (!videoId) return null;
 
-  let payload = await probeInvidiousInstance('https://yt.chocolatemoo53.com', videoId, 20000);
+  let winner = await probeInvidiousInstance('https://yt.chocolatemoo53.com', videoId, 20000);
 
-  if (!payload) {
+  if (!winner) {
     const extraInstances = (await discoverInvidiousInstances()).filter(
       (u) => u !== 'https://yt.chocolatemoo53.com'
     );
     if (extraInstances.length > 0) {
       try {
-        payload = await Promise.any(
+        winner = await Promise.any(
           extraInstances.map(async (inst) => {
             const res = await probeInvidiousInstance(inst, videoId, 12000);
             if (!res) throw new Error('Empty Invidious response');
@@ -130,13 +139,14 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
           })
         );
       } catch {
-        payload = null;
+        winner = null;
       }
     }
   }
 
-  if (!payload) return null;
+  if (!winner) return null;
 
+  const { instanceBase, payload } = winner;
   const title = payload.title || 'YouTube Video';
   const thumbs = payload.videoThumbnails || [];
   const thumbnail =
@@ -153,6 +163,7 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
       ext: f.container || 'mp4',
       resolution: `${h}p MP4`,
       url: f.url,
+      proxy_url: buildCompanionProxyUrl(instanceBase, videoId, f.itag),
       filesize_approx: f.clen ? Number(f.clen) : undefined,
       has_video: true,
       has_audio: true,
@@ -175,6 +186,7 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
         ext: isMp4 ? 'mp4' : 'webm',
         resolution: `${h}p`,
         url: a.url,
+        proxy_url: buildCompanionProxyUrl(instanceBase, videoId, a.itag),
         filesize_approx: a.clen ? Number(a.clen) : undefined,
         has_video: true,
         has_audio: true,
@@ -196,6 +208,7 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
     });
 
   const bestAudio = audioStreams[0];
+  const audioProxyUrl = bestAudio ? buildCompanionProxyUrl(instanceBase, videoId, bestAudio.itag) : undefined;
   const formats: BrowserFormatItem[] = [...videoFormats];
   if (bestAudio?.url) {
     formats.push({
@@ -204,6 +217,7 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
       ext: 'mp3',
       resolution: 'Audio',
       url: bestAudio.url,
+      proxy_url: audioProxyUrl,
       filesize_approx: bestAudio.clen ? Number(bestAudio.clen) : undefined,
       has_video: false,
       has_audio: true,
@@ -218,6 +232,7 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
     thumbnail,
     video_url: formats[0].url,
     audio_url: bestAudio?.url,
+    audio_proxy_url: audioProxyUrl,
     duration: payload.lengthSeconds,
     platform: 'YouTube (Direct Browser Gateway)',
     videoId,
