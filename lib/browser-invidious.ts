@@ -20,6 +20,7 @@ export interface BrowserExtractedMedia {
   download_url?: string;
   audio_url?: string;
   audio_proxy_url?: string;
+  audio_webm_proxy_url?: string;
   duration?: number;
   platform?: string;
   videoId?: string;
@@ -51,6 +52,12 @@ export function extractYouTubeVideoId(rawUrl: string): string | null {
     .trim()
     .match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{11})/i);
   return match?.[1] ?? null;
+}
+
+function extractApproxSize(item: InvidiousStreamRaw): number | undefined {
+  if (item.clen && Number(item.clen) > 0) return Number(item.clen);
+  const m = item.url?.match(/[?&]clen=(\d+)/);
+  return m ? Number(m[1]) : undefined;
 }
 
 function parseHeight(item: InvidiousStreamRaw): number {
@@ -170,7 +177,7 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
       resolution: `${h}p MP4`,
       url: f.url,
       proxy_url: buildCompanionProxyUrl(instanceBase, videoId, f.itag),
-      filesize_approx: f.clen ? Number(f.clen) : undefined,
+      filesize_approx: extractApproxSize(f),
       has_video: true,
       has_audio: true,
       is_progressive: true,
@@ -186,14 +193,24 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
     const isMp4 = mime.includes('video/mp4');
     const existing = byHeight.get(h);
     if (!existing || (isMp4 && existing.ext !== 'mp4')) {
+      const resLabel =
+        h >= 4320
+          ? '4320p 8K'
+          : h >= 2160
+          ? '2160p 4K'
+          : h >= 1440
+          ? '1440p 2K'
+          : h >= 1080
+          ? '1080p Full HD'
+          : `${h}p`;
       byHeight.set(h, {
         format_id: String(a.itag || ''),
-        format_note: `${h}p ${h >= 1080 ? 'Full HD ' : ''}(Video + Audio MP4)`,
+        format_note: `${resLabel} (Video + Audio ${isMp4 ? 'MP4' : 'WebM'})`,
         ext: isMp4 ? 'mp4' : 'webm',
         resolution: `${h}p`,
         url: a.url,
         proxy_url: buildCompanionProxyUrl(instanceBase, videoId, a.itag),
-        filesize_approx: a.clen ? Number(a.clen) : undefined,
+        filesize_approx: extractApproxSize(a),
         has_video: true,
         has_audio: true,
       });
@@ -214,7 +231,11 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
     });
 
   const bestAudio = audioStreams[0];
+  const bestWebmAudio = audioStreams.find((a) => (a.type || '').toLowerCase().includes('audio/webm'));
   const audioProxyUrl = bestAudio ? buildCompanionProxyUrl(instanceBase, videoId, bestAudio.itag) : undefined;
+  const audioWebmProxyUrl = bestWebmAudio
+    ? buildCompanionProxyUrl(instanceBase, videoId, bestWebmAudio.itag)
+    : undefined;
   const formats: BrowserFormatItem[] = [...videoFormats];
   if (bestAudio?.url) {
     formats.push({
@@ -224,7 +245,7 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
       resolution: 'Audio',
       url: bestAudio.url,
       proxy_url: audioProxyUrl,
-      filesize_approx: bestAudio.clen ? Number(bestAudio.clen) : undefined,
+      filesize_approx: extractApproxSize(bestAudio),
       has_video: false,
       has_audio: true,
     });
@@ -239,6 +260,7 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
     video_url: formats[0].url,
     audio_url: bestAudio?.url,
     audio_proxy_url: audioProxyUrl,
+    audio_webm_proxy_url: audioWebmProxyUrl,
     duration: payload.lengthSeconds,
     platform: 'YouTube (Direct Browser Gateway)',
     videoId,

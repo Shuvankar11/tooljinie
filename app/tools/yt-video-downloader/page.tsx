@@ -42,6 +42,7 @@ interface ExtractedMedia {
   download_url?: string;
   audio_url?: string;
   audio_proxy_url?: string;
+  audio_webm_proxy_url?: string;
   duration?: number;
   platform?: string;
   videoId?: string;
@@ -173,7 +174,9 @@ export default function YtVideoDownloaderPage() {
                 audioProxyUrl:
                   extractedData?.audio_proxy_url ||
                   extractedData?.formats.find((f) => !f.has_video && f.has_audio)?.proxy_url,
+                audioWebmProxyUrl: extractedData?.audio_webm_proxy_url,
                 videoExt: matchedFormat.ext,
+                videoSizeApprox: matchedFormat.filesize_approx,
                 title: extractedData?.title || 'YouTube Video',
                 isProgressive: matchedFormat.is_progressive,
                 onStatus: setDownloadStatusMsg,

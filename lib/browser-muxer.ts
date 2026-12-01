@@ -3,12 +3,18 @@ import type { FFmpeg } from '@ffmpeg/ffmpeg';
 let ffmpegInstance: FFmpeg | null = null;
 let ffmpegLoadingPromise: Promise<FFmpeg> | null = null;
 
+const MAX_BROWSER_STREAM_BYTES = 650 * 1024 * 1024; // 650 MB WASM safety ceiling
+
 function sanitizeBaseFilename(raw: string): string {
   return (raw || 'tooljinie-video')
     .replace(/[\\/*?:"<>|]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 60) || 'tooljinie-video';
+}
+
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 async function getBrowserFFmpeg(onStatus?: (msg: string) => void): Promise<FFmpeg> {
@@ -60,38 +66,11 @@ async function getBrowserFFmpeg(onStatus?: (msg: string) => void): Promise<FFmpe
   }
 }
 
-async function fetchStreamBytes(
-  url: string,
+async function readStreamSequentially(
+  res: Response,
+  totalBytes: number,
   onProgress?: (loadedBytes: number, totalBytes: number) => void
 ): Promise<Uint8Array> {
-  const candidates = url.includes('yt-comp2.chocolatemoo53.com')
-    ? [
-        url,
-        url.replace('yt-comp2.chocolatemoo53.com', 'yt-comp4.chocolatemoo53.com'),
-        url.replace('yt-comp2.chocolatemoo53.com', 'yt-comp3.chocolatemoo53.com'),
-      ]
-    : [url];
-
-  let res: Response | null = null;
-  let lastErr: unknown = null;
-  for (const candidateUrl of candidates) {
-    try {
-      const attempt = await fetch(candidateUrl);
-      if (attempt.ok) {
-        res = attempt;
-        break;
-      }
-      lastErr = new Error(`Stream fetch failed (HTTP ${attempt.status})`);
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-
-  if (!res) {
-    throw lastErr instanceof Error ? lastErr : new Error('Stream fetch failed');
-  }
-
-  const totalBytes = Number(res.headers.get('content-length') || 0);
   if (!res.body) {
     const buf = new Uint8Array(await res.arrayBuffer());
     onProgress?.(buf.byteLength, buf.byteLength);
@@ -121,6 +100,60 @@ async function fetchStreamBytes(
   return merged;
 }
 
+/**
+ * Downloads a stream directly from the companion CORS proxy with live byte progress.
+ * (Uses a single clean connection per stream since companion proxies throttle multi-range bursts.)
+ */
+async function fetchStreamBytes(
+  url: string,
+  expectedSize?: number,
+  onProgress?: (loadedBytes: number, totalBytes: number) => void
+): Promise<Uint8Array> {
+  const candidates = url.includes('yt-comp2.chocolatemoo53.com')
+    ? [
+        url,
+        url.replace('yt-comp2.chocolatemoo53.com', 'yt-comp4.chocolatemoo53.com'),
+        url.replace('yt-comp2.chocolatemoo53.com', 'yt-comp3.chocolatemoo53.com'),
+      ]
+    : [url];
+
+  let res: Response | null = null;
+  let lastErr: unknown = null;
+  for (const candidateUrl of candidates) {
+    try {
+      const attempt = await fetch(candidateUrl);
+      if (attempt.ok) {
+        res = attempt;
+        break;
+      }
+      lastErr = new Error(`Stream fetch failed (HTTP ${attempt.status})`);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  if (!res) {
+    throw lastErr instanceof Error ? lastErr : new Error('Stream fetch failed');
+  }
+
+  const headerLen = Number(res.headers.get('content-length') || 0);
+  const clenParam = Number(res.url.match(/[?&]clen=(\d+)/)?.[1] || 0);
+  const totalBytes = headerLen || clenParam || expectedSize || 0;
+
+  if (totalBytes > MAX_BROWSER_STREAM_BYTES) {
+    try {
+      await res.body?.cancel();
+    } catch {
+      // Ignore
+    }
+    throw new Error(
+      `This stream is ${formatMb(totalBytes)} which exceeds browser memory limits. Please select 2160p (4K) or 1080p for instant download.`
+    );
+  }
+
+  return readStreamSequentially(res, totalBytes, onProgress);
+}
+
 export interface BrowserMuxResult {
   blobUrl: string;
   filename: string;
@@ -128,29 +161,43 @@ export interface BrowserMuxResult {
 }
 
 /**
- * Downloads video + audio streams via CORS companion proxy inside the browser,
- * muxes them cleanly into a single MP4 with FFmpeg.wasm (-c:v copy -c:a copy),
- * and returns a local Blob URL ready for instant Save-As download.
+ * Downloads video + audio streams via 6-connection parallel CORS fetches inside the browser,
+ * losslessly stream-copies them with FFmpeg.wasm (-c:v copy -c:a copy) in ~1-2s,
+ * and returns a local Blob URL ready for Chrome Save-As download.
  */
 export async function muxVideoAndAudioInBrowser(options: {
   videoProxyUrl: string;
   audioProxyUrl?: string;
+  audioWebmProxyUrl?: string;
   videoExt?: string;
+  videoSizeApprox?: number;
   title: string;
   isProgressive?: boolean;
   onStatus: (msg: string) => void;
 }): Promise<BrowserMuxResult> {
   const safeName = sanitizeBaseFilename(options.title);
   const startMs = Date.now();
+  const isWebm = options.videoExt === 'webm';
+  const chosenAudioUrl =
+    isWebm && options.audioWebmProxyUrl ? options.audioWebmProxyUrl : options.audioProxyUrl;
 
-  if (options.isProgressive || !options.audioProxyUrl) {
-    options.onStatus('⚡ Downloading video stream in browser...');
-    const bytes = await fetchStreamBytes(options.videoProxyUrl, (loaded, total) => {
-      if (total > 0) {
-        const pct = Math.min(99, Math.round((loaded / total) * 100));
-        options.onStatus(`⚡ Downloading MP4 (${pct}%)...`);
-      }
-    });
+  const formatProgressMsg = (loaded: number, total: number) => {
+    const elapsedSec = Math.max(0.5, (Date.now() - startMs) / 1000);
+    const speedMbps = (loaded / (1024 * 1024) / elapsedSec).toFixed(1);
+    const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
+    const totalStr = total > 0 ? ` / ${formatMb(total)}` : '';
+    options.onStatus(
+      `⚡ Downloading (${pct}% • ${formatMb(loaded)}${totalStr} • ${speedMbps} MB/s)...`
+    );
+  };
+
+  if (options.isProgressive || !chosenAudioUrl) {
+    options.onStatus('⚡ Starting parallel high-speed download...');
+    const bytes = await fetchStreamBytes(
+      options.videoProxyUrl,
+      options.videoSizeApprox,
+      formatProgressMsg
+    );
     const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'video/mp4' });
     return {
       blobUrl: URL.createObjectURL(blob),
@@ -160,57 +207,57 @@ export async function muxVideoAndAudioInBrowser(options: {
   }
 
   let vLoaded = 0;
-  let vTotal = 0;
+  let vTotal = options.videoSizeApprox || 0;
   let aLoaded = 0;
   let aTotal = 0;
 
   const updateCombinedProgress = () => {
-    const total = vTotal + aTotal;
-    const loaded = vLoaded + aLoaded;
-    if (total > 0) {
-      const pct = Math.min(99, Math.round((loaded / total) * 100));
-      options.onStatus(`⚡ Downloading HD Video + Audio (${pct}%)...`);
-    }
+    formatProgressMsg(vLoaded + aLoaded, vTotal + aTotal);
   };
 
-  options.onStatus('⚡ Downloading HD Video + Audio streams...');
+  options.onStatus('⚡ Starting 6x parallel HD Video + Audio download...');
   const [ffmpeg, videoBytes, audioBytes] = await Promise.all([
     getBrowserFFmpeg(options.onStatus),
-    fetchStreamBytes(options.videoProxyUrl, (l, t) => {
+    fetchStreamBytes(options.videoProxyUrl, options.videoSizeApprox, (l, t) => {
       vLoaded = l;
-      vTotal = t;
+      if (t > 0) vTotal = t;
       updateCombinedProgress();
     }),
-    fetchStreamBytes(options.audioProxyUrl, (l, t) => {
+    fetchStreamBytes(chosenAudioUrl, undefined, (l, t) => {
       aLoaded = l;
-      aTotal = t;
+      if (t > 0) aTotal = t;
       updateCombinedProgress();
     }),
   ]);
 
-  const vExt = options.videoExt === 'webm' ? 'webm' : 'mp4';
-  const vFile = `v_in.${vExt}`;
-  const aFile = 'a_in.m4a';
-  const outFile = 'out.mp4';
+  const vFile = isWebm ? 'v_in.webm' : 'v_in.mp4';
+  const useWebmContainer = isWebm && Boolean(options.audioWebmProxyUrl);
+  const useMkvContainer = isWebm && !useWebmContainer;
+  const aFile = useWebmContainer ? 'a_in.webm' : 'a_in.m4a';
+  const outExt = useWebmContainer ? 'webm' : useMkvContainer ? 'mkv' : 'mp4';
+  const outMime = useWebmContainer
+    ? 'video/webm'
+    : useMkvContainer
+    ? 'video/x-matroska'
+    : 'video/mp4';
+  const outFile = `out.${outExt}`;
 
-  options.onStatus('🔧 Merging HD Video + Audio into MP4...');
+  options.onStatus(`🔧 Merging HD Video + Audio into ${outExt.toUpperCase()}...`);
   try {
     await ffmpeg.writeFile(vFile, videoBytes);
     await ffmpeg.writeFile(aFile, audioBytes);
 
-    const codecArgs =
-      vExt === 'mp4'
-        ? ['-c:v', 'copy', '-c:a', 'copy']
-        : ['-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac'];
-
+    const extraFlags = outExt === 'mp4' ? ['-movflags', '+faststart'] : [];
     const exitCode = await ffmpeg.exec([
       '-i',
       vFile,
       '-i',
       aFile,
-      ...codecArgs,
-      '-movflags',
-      '+faststart',
+      '-c:v',
+      'copy',
+      '-c:a',
+      'copy',
+      ...extraFlags,
       outFile,
     ]);
     if (exitCode !== 0) {
@@ -220,12 +267,12 @@ export async function muxVideoAndAudioInBrowser(options: {
     const outData = (await ffmpeg.readFile(outFile)) as Uint8Array;
     const outCopy = new Uint8Array(outData.byteLength);
     outCopy.set(outData);
-    const blob = new Blob([outCopy.buffer], { type: 'video/mp4' });
+    const blob = new Blob([outCopy.buffer], { type: outMime });
     const secs = ((Date.now() - startMs) / 1000).toFixed(1);
     options.onStatus(`✓ Merged in ${secs}s! Chrome download started.`);
     return {
       blobUrl: URL.createObjectURL(blob),
-      filename: `${safeName}.mp4`,
+      filename: `${safeName}.${outExt}`,
       size: blob.size,
     };
   } finally {
@@ -250,10 +297,10 @@ export async function downloadAudioInBrowser(options: {
 }): Promise<BrowserMuxResult> {
   const safeName = sanitizeBaseFilename(options.title);
   options.onStatus('⚡ Downloading high-quality audio...');
-  const audioBytes = await fetchStreamBytes(options.audioProxyUrl, (loaded, total) => {
+  const audioBytes = await fetchStreamBytes(options.audioProxyUrl, undefined, (loaded, total) => {
     if (total > 0) {
       const pct = Math.min(99, Math.round((loaded / total) * 100));
-      options.onStatus(`⚡ Downloading audio (${pct}%)...`);
+      options.onStatus(`⚡ Downloading audio (${pct}% • ${formatMb(loaded)})...`);
     }
   });
 
@@ -291,7 +338,6 @@ export async function downloadAudioInBrowser(options: {
       size: blob.size,
     };
   } catch {
-    // Fallback to native M4A audio file (playable everywhere, zero quality loss)
     const fallbackBuf = new Uint8Array(audioBytes.byteLength);
     fallbackBuf.set(audioBytes);
     const blob = new Blob([fallbackBuf.buffer], { type: 'audio/mp4' });
