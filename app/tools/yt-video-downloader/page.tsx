@@ -77,13 +77,18 @@ export default function YtVideoDownloaderPage() {
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [downloadStatusMsg, setDownloadStatusMsg] = useState<string | null>(null);
+  const [cloudAwake, setCloudAwake] = useState<boolean>(false);
 
   const cloudExtractUrl = CLOUD_EXTRACT_URL;
   const cloudApiBase = CLOUD_API_BASE;
 
   useEffect(() => {
     // Wake up Render free-tier backend as soon as user opens the tool page
-    fetch(`${cloudApiBase}/`).catch(() => {});
+    fetch(`${cloudApiBase}/`)
+      .then((res) => {
+        if (res.ok) setCloudAwake(true);
+      })
+      .catch(() => {});
   }, [cloudApiBase]);
 
   const fetchWithTimeout = async (
@@ -160,7 +165,68 @@ export default function YtVideoDownloaderPage() {
         extractedData?.audio_url ||
         extractedData?.formats.find((f) => !f.has_video && f.has_audio)?.url;
 
-      // Browser-side CORS companion muxing (bypasses cloud datacenter IP blocks completely)
+      // Fast Server Live Stream-Mux: immediately starts Chrome's native Downloads bar
+      // (zero 1%..100% webpage waiting) whenever Render backend is reachable.
+      const extractItagFromUrl = (raw?: string): string | null =>
+        raw?.match(/[?&]itag=(\d{1,4})/)?.[1] ?? null;
+
+      if (engineMode !== 'local-python' && extractedData?.videoId && matchedFormat?.proxy_url) {
+        const vItag = extractItagFromUrl(matchedFormat.proxy_url);
+        const rawAudioUrl = isAudio
+          ? matchedFormat.proxy_url
+          : matchedFormat.ext === 'webm' && extractedData.audio_webm_proxy_url
+          ? extractedData.audio_webm_proxy_url
+          : extractedData.audio_proxy_url ||
+            extractedData.formats.find((f) => !f.has_video && f.has_audio)?.proxy_url;
+        const aItag = extractItagFromUrl(rawAudioUrl) || '140';
+        const streamMode = isAudio
+          ? 'mp3'
+          : matchedFormat.ext === 'webm'
+          ? extractedData.audio_webm_proxy_url
+            ? 'webm'
+            : 'mkv'
+          : 'mp4';
+
+        if (isAudio || vItag) {
+          let serverReady = cloudAwake;
+          if (!serverReady) {
+            setDownloadStatusMsg('⚡ Connecting to fast stream server...');
+            try {
+              const wakeRes = await fetchWithTimeout(`${cloudApiBase}/`, {}, 55000);
+              if (wakeRes.ok) {
+                serverReady = true;
+                setCloudAwake(true);
+              }
+            } catch {
+              serverReady = false;
+            }
+          }
+
+          if (serverReady) {
+            const params = new URLSearchParams({
+              video_id: extractedData.videoId,
+              a_itag: aItag,
+              mode: streamMode,
+              title: extractedData.title || 'video',
+            });
+            if (!isAudio && vItag) {
+              params.set('v_itag', vItag);
+            }
+            const streamMuxUrl = `${cloudApiBase}/api/stream-mux?${params.toString()}`;
+            setDownloadStatusMsg(
+              '✓ Download started in Chrome Downloads bar! (No webpage waiting needed)'
+            );
+            triggerBrowserDownload(
+              streamMuxUrl,
+              `${(extractedData.title || 'video').slice(0, 60)}.${streamMode}`
+            );
+            setTimeout(() => setDownloadStatusMsg(null), 8000);
+            return;
+          }
+        }
+      }
+
+      // Browser-side CORS companion muxing fallback if cloud server is unreachable
       if (engineMode !== 'local-python' && matchedFormat?.proxy_url) {
         try {
           const muxed = isAudio

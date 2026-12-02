@@ -1121,7 +1121,7 @@ def mux_direct_streams(
                 fv.result()
                 fa.result()
             subprocess.run(
-                ["ffmpeg", "-y", "-i", tmp_video, "-i", tmp_audio, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", final_mp4],
+                ["ffmpeg", "-y", "-i", tmp_video, "-i", tmp_audio, "-c:v", "copy", "-c:a", "copy", "-movflags", "+faststart", final_mp4],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
@@ -1166,7 +1166,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.9.0",
+        "version": "2.10.0",
         "cookies_detected": bool(cookie_file),
         "pot_provider_active": is_pot_server_listening(),
         "pot_script_present": os.path.exists("/opt/bgutil/build/main.js"),
@@ -1272,6 +1272,127 @@ def get_cached_file(file: str, title: str = "video"):
         path=fpath,
         filename=filename,
         media_type=media_type,
+    )
+
+
+@app.get("/api/stream-mux")
+def stream_mux_direct(
+    video_id: str,
+    v_itag: Optional[str] = None,
+    a_itag: str = "140",
+    mode: str = "mp4",
+    title: str = "video",
+):
+    """
+    Streams live FFmpeg-muxed HD Video + Audio (or MP3 Audio) directly to Chrome's
+    native Downloads bar as bytes arrive — eliminating full-file webpage buffering.
+    """
+    clean_vid = (video_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", clean_vid):
+        raise HTTPException(status_code=400, detail="Invalid YouTube video_id.")
+
+    clean_mode = mode.lower().strip()
+    if clean_mode not in ("mp4", "webm", "mkv", "mp3"):
+        raise HTTPException(status_code=400, detail="Unsupported output mode.")
+
+    if not re.fullmatch(r"\d{1,4}", (a_itag or "").strip()):
+        raise HTTPException(status_code=400, detail="Invalid audio itag.")
+    clean_a_itag = a_itag.strip()
+
+    clean_v_itag = None
+    if clean_mode != "mp3":
+        if not v_itag or not re.fullmatch(r"\d{1,4}", v_itag.strip()):
+            raise HTTPException(status_code=400, detail="Invalid video itag.")
+        clean_v_itag = v_itag.strip()
+
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    hosts = [
+        "yt-comp4.chocolatemoo53.com",
+        "yt-comp3.chocolatemoo53.com",
+        "yt-comp2.chocolatemoo53.com",
+    ]
+
+    proc = None
+    first_chunk = b""
+
+    for host in hosts:
+        a_url = f"https://{host}/companion/latest_version?id={clean_vid}&itag={clean_a_itag}&local=true"
+        if clean_mode == "mp3":
+            cmd = [
+                "ffmpeg", "-loglevel", "error",
+                "-user_agent", ua, "-i", a_url,
+                "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", "pipe:1",
+            ]
+        else:
+            v_url = f"https://{host}/companion/latest_version?id={clean_vid}&itag={clean_v_itag}&local=true"
+            fmt_flags = (
+                ["-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof"]
+                if clean_mode == "mp4"
+                else (["-f", "webm"] if clean_mode == "webm" else ["-f", "matroska"])
+            )
+            cmd = [
+                "ffmpeg", "-loglevel", "error",
+                "-user_agent", ua, "-i", v_url,
+                "-user_agent", ua, "-i", a_url,
+                "-c:v", "copy", "-c:a", "copy",
+                *fmt_flags, "pipe:1",
+            ]
+
+        candidate_proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        chunk = candidate_proc.stdout.read(32768) if candidate_proc.stdout else b""
+        if chunk:
+            proc = candidate_proc
+            first_chunk = chunk
+            break
+
+        try:
+            candidate_proc.kill()
+            candidate_proc.wait(timeout=2)
+        except Exception:
+            pass
+
+    if not proc or not first_chunk:
+        raise HTTPException(status_code=502, detail="Unable to stream-mux from companion gateways.")
+
+    safe_title = re.sub(r'[\\/*?:"<>|]', "", title or "video").strip()[:60] or "video"
+    ascii_title = re.sub(r"[^\x20-\x7E]", "_", safe_title).strip() or "video"
+    filename_ascii = f"{ascii_title}.{clean_mode}"
+    filename_utf8 = urllib.parse.quote(f"{safe_title}.{clean_mode}")
+
+    media_types = {
+        "mp4": "video/mp4",
+        "webm": "video/webm",
+        "mkv": "video/x-matroska",
+        "mp3": "audio/mpeg",
+    }
+
+    def iter_ffmpeg_stdout():
+        try:
+            yield first_chunk
+            while True:
+                data = proc.stdout.read(65536)
+                if not data:
+                    break
+                yield data
+        finally:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        iter_ffmpeg_stdout(),
+        media_type=media_types[clean_mode],
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename_ascii}"; filename*=UTF-8\'\'{filename_utf8}',
+            "Cache-Control": "no-store",
+        },
     )
 
 @app.get("/api/download")
