@@ -9,6 +9,7 @@ import os
 import re
 import json
 import time
+import uuid
 import socket
 import subprocess
 import concurrent.futures
@@ -38,6 +39,7 @@ app.add_middleware(
 # Local Temporary Cache for Ultra-Fast Multi-Threaded Downloads
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "tooljinie_media_cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
+_MEDIA_MUX_CACHE = {}
 
 
 def ensure_pot_server_running() -> None:
@@ -1166,7 +1168,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.10.0",
+        "version": "2.11.0",
         "cookies_detected": bool(cookie_file),
         "pot_provider_active": is_pot_server_listening(),
         "pot_script_present": os.path.exists("/opt/bgutil/build/main.js"),
@@ -1395,6 +1397,114 @@ def stream_mux_direct(
         },
     )
 
+
+@app.get("/api/media-stream/{token}")
+def stream_cached_media_mux(token: str):
+    """
+    Streams non-YouTube extracted media (such as Instagram Reels with separate
+    DASH video + audio) directly to Chrome with audio merged cleanly into MP4.
+    """
+    if not re.fullmatch(r"[a-f0-9]{32}", (token or "").strip()):
+        raise HTTPException(status_code=400, detail="Invalid stream token.")
+
+    now = time.time()
+    expired = [k for k, v in list(_MEDIA_MUX_CACHE.items()) if now - v.get("ts", 0) > 3600]
+    for k in expired:
+        _MEDIA_MUX_CACHE.pop(k, None)
+
+    entry = _MEDIA_MUX_CACHE.get(token)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Stream link expired. Please extract the link again.")
+
+    title = entry.get("title") or "instagram_reel"
+    safe_title = re.sub(r'[\\/*?:"<>|]', "", title).strip()[:60] or "instagram_reel"
+    ascii_title = re.sub(r"[^\x20-\x7E]", "_", safe_title).strip() or "instagram_reel"
+    filename_ascii = f"{ascii_title}.mp4"
+    filename_utf8 = urllib.parse.quote(f"{safe_title}.mp4")
+    cd_header = f'attachment; filename="{filename_ascii}"; filename*=UTF-8\'\'{filename_utf8}'
+
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+
+    progressive_url = entry.get("progressive_url")
+    if progressive_url and not (entry.get("video_url") and entry.get("audio_url")):
+        try:
+            req = urllib.request.Request(progressive_url, headers={"User-Agent": ua, "Accept": "*/*"})
+            remote = urllib.request.urlopen(req, timeout=30)
+
+            def iter_prog():
+                try:
+                    while True:
+                        chunk = remote.read(128 * 1024)
+                        if not chunk:
+                            break
+                        yield chunk
+                finally:
+                    remote.close()
+
+            resp_headers = {"Content-Disposition": cd_header, "Cache-Control": "no-store"}
+            if remote.headers.get("Content-Length"):
+                resp_headers["Content-Length"] = remote.headers.get("Content-Length")
+            return StreamingResponse(iter_prog(), media_type="video/mp4", headers=resp_headers)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to stream reel: {exc}")
+
+    video_url = entry.get("video_url")
+    audio_url = entry.get("audio_url")
+    if not video_url:
+        raise HTTPException(status_code=404, detail="Missing video stream.")
+
+    # Try stream-copy first; fall back to AAC encode if audio codec isn't MP4-native
+    codec_attempts = (
+        ["-c:v", "copy", "-c:a", "copy"],
+        ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"],
+    )
+    proc = None
+    first_chunk = b""
+    for codec_args in codec_attempts:
+        cmd = [
+            "ffmpeg", "-loglevel", "error",
+            "-user_agent", ua, "-i", video_url,
+            *(["-user_agent", ua, "-i", audio_url] if audio_url else []),
+            *codec_args,
+            "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1",
+        ]
+        cand = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        chunk = cand.stdout.read(32768) if cand.stdout else b""
+        if chunk:
+            proc = cand
+            first_chunk = chunk
+            break
+        try:
+            cand.kill()
+            cand.wait(timeout=2)
+        except Exception:
+            pass
+
+    if not proc or not first_chunk:
+        raise HTTPException(status_code=502, detail="Could not mux Instagram Reel video + audio.")
+
+    def iter_muxed():
+        try:
+            yield first_chunk
+            while True:
+                data = proc.stdout.read(65536)
+                if not data:
+                    break
+                yield data
+        finally:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        iter_muxed(),
+        media_type="video/mp4",
+        headers={"Content-Disposition": cd_header, "Cache-Control": "no-store"},
+    )
+
 @app.get("/api/download")
 def download_media_stream(
     url: Optional[str] = None,
@@ -1574,6 +1684,8 @@ def extract_media_url(payload: ExtractRequest):
 
             best_progressive_video_url = None
             best_progressive_height = -1
+            best_video_only_url = None
+            best_video_only_height = -1
             best_audio_url = None
             max_abr = -1
 
@@ -1685,9 +1797,12 @@ def extract_media_url(payload: ExtractRequest):
                             download_url=dl_endpoint,
                             filesize_approx=f.get('filesize') or f.get('filesize_approx'),
                             has_video=True,
-                            has_audio=True
+                            has_audio=False
                         )
                         video_only_formats.append((height, fmt_obj))
+                        if height > best_video_only_height or not best_video_only_url:
+                            best_video_only_height = height
+                            best_video_only_url = f_url
 
             unique_video_formats = {}
             for height, fmt in combined_formats:
@@ -1716,8 +1831,29 @@ def extract_media_url(payload: ExtractRequest):
                     detail="No direct streamable URL could be extracted for this video."
                 )
 
-            main_dl_url = f"/api/download?video_id={safe_video_id}&quality=1080p&title={urllib.parse.quote(title)}"
-            main_audio_url = f"/api/download?video_id={safe_video_id}&quality=audio&title={urllib.parse.quote(title)}"
+            if yt_id:
+                main_dl_url = f"/api/download?video_id={safe_video_id}&quality=1080p&title={urllib.parse.quote(title)}"
+                main_audio_url = f"/api/download?video_id={safe_video_id}&quality=audio&title={urllib.parse.quote(title)}"
+            else:
+                token = uuid.uuid4().hex
+                if best_video_only_url and best_audio_url and (not best_progressive_video_url or best_video_only_height > best_progressive_height):
+                    _MEDIA_MUX_CACHE[token] = {
+                        "video_url": best_video_only_url,
+                        "audio_url": best_audio_url,
+                        "title": title,
+                        "ts": time.time(),
+                    }
+                    main_dl_url = f"/api/media-stream/{token}"
+                elif best_progressive_video_url:
+                    _MEDIA_MUX_CACHE[token] = {
+                        "progressive_url": best_progressive_video_url,
+                        "title": title,
+                        "ts": time.time(),
+                    }
+                    main_dl_url = f"/api/media-stream/{token}"
+                else:
+                    main_dl_url = chosen_video_url
+                main_audio_url = best_audio_url
 
             return ExtractResponse(
                 success=True,
@@ -1725,7 +1861,7 @@ def extract_media_url(payload: ExtractRequest):
                 thumbnail=thumbnail,
                 video_url=chosen_video_url,
                 download_url=main_dl_url,
-                audio_url=main_audio_url if best_audio_url else None,
+                audio_url=main_audio_url,
                 duration=duration,
                 platform=extractor_key,
                 videoId=safe_video_id,

@@ -35,6 +35,7 @@ interface ExtractedMedia {
   title: string;
   thumbnail?: string;
   video_url: string;
+  download_url?: string;
   audio_url?: string;
   duration?: number;
   platform?: string;
@@ -79,7 +80,7 @@ export default function InstaReelDownloaderPage() {
 
       try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 45000);
+        const timer = setTimeout(() => controller.abort(), 75000);
         const response = await fetch(backendUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -309,33 +310,43 @@ export default function InstaReelDownloaderPage() {
               </p>
 
               {/* Download Action Buttons */}
-              <div className="pt-2 flex flex-wrap items-center justify-center sm:justify-start gap-3">
-                {/* Primary Anchor Tag with target="_blank" as requested */}
-                <a
-                  href={extractedData.video_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-rose-500 to-purple-600 hover:from-rose-600 hover:to-purple-700 text-white font-bold text-sm shadow-md transition-all flex items-center gap-2 active:scale-95"
-                >
-                  <Download className="w-4 h-4" /> Download High Quality
-                </a>
+              {(() => {
+                const backendOrigin = backendUrl.replace(/\/api\/extract\/?$/, '');
+                const primaryDownloadHref = extractedData.download_url?.startsWith('/')
+                  ? `${backendOrigin}${extractedData.download_url}`
+                  : extractedData.download_url || extractedData.video_url;
+                const isMuxedStream = Boolean(extractedData.download_url?.startsWith('/api/media-stream/'));
 
-                <button
-                  type="button"
-                  onClick={() => copyToClipboard(extractedData.video_url)}
-                  className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
-                >
-                  {copiedUrl === extractedData.video_url ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-500" /> Copied Direct Link!
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" /> Copy Direct URL
-                    </>
-                  )}
-                </button>
-              </div>
+                return (
+                  <div className="pt-2 flex flex-wrap items-center justify-center sm:justify-start gap-3">
+                    <a
+                      href={primaryDownloadHref}
+                      download={!isMuxedStream ? 'instagram-reel.mp4' : undefined}
+                      target={isMuxedStream ? undefined : '_blank'}
+                      rel={isMuxedStream ? undefined : 'noopener noreferrer'}
+                      className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-rose-500 to-purple-600 hover:from-rose-600 hover:to-purple-700 text-white font-bold text-sm shadow-md transition-all flex items-center gap-2 active:scale-95"
+                    >
+                      <Download className="w-4 h-4" /> Download High Quality (MP4 + Audio)
+                    </a>
+
+                    <button
+                      type="button"
+                      onClick={() => copyToClipboard(primaryDownloadHref)}
+                      className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                    >
+                      {copiedUrl === primaryDownloadHref ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-500" /> Copied Link!
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" /> Copy Download URL
+                        </>
+                      )}
+                    </button>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </div>
