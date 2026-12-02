@@ -109,11 +109,11 @@ async function fetchStreamBytes(
   expectedSize?: number,
   onProgress?: (loadedBytes: number, totalBytes: number) => void
 ): Promise<Uint8Array> {
-  const candidates = url.includes('yt-comp2.chocolatemoo53.com')
+  const candidates = url.includes('chocolatemoo53.com')
     ? [
-        url,
-        url.replace('yt-comp2.chocolatemoo53.com', 'yt-comp4.chocolatemoo53.com'),
-        url.replace('yt-comp2.chocolatemoo53.com', 'yt-comp3.chocolatemoo53.com'),
+        url.replace(/yt-comp\d+\.chocolatemoo53\.com/, 'yt-comp4.chocolatemoo53.com'),
+        url.replace(/yt-comp\d+\.chocolatemoo53\.com/, 'yt-comp3.chocolatemoo53.com'),
+        url.replace(/yt-comp\d+\.chocolatemoo53\.com/, 'yt-comp2.chocolatemoo53.com'),
       ]
     : [url];
 

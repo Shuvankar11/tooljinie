@@ -828,7 +828,9 @@ def download_stream_to_file(url: str, dest_path: str) -> None:
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
         },
     )
     with urllib.request.urlopen(req, timeout=60) as resp, open(dest_path, "wb") as out_f:
@@ -1063,10 +1065,18 @@ def _download_with_invidious_proxy_fallback(stream_url: str, dest_path: str, vid
     except Exception as first_err:
         itag = _extract_itag(stream_url)
         if itag and re.fullmatch(r"[\w-]{11}", video_id):
-            proxy_url = f"https://yt.chocolatemoo53.com/latest_version?id={video_id}&itag={itag}&local=true"
-            logger.info(f"Direct googlevideo fetch failed ({first_err}); trying Invidious companion proxy for itag={itag}")
-            download_stream_to_file(proxy_url, dest_path)
-            return
+            proxy_candidates = [
+                f"https://yt-comp4.chocolatemoo53.com/companion/latest_version?id={video_id}&itag={itag}&local=true",
+                f"https://yt-comp3.chocolatemoo53.com/companion/latest_version?id={video_id}&itag={itag}&local=true",
+                f"https://yt-comp2.chocolatemoo53.com/companion/latest_version?id={video_id}&itag={itag}&local=true",
+            ]
+            for proxy_url in proxy_candidates:
+                try:
+                    logger.info(f"Direct googlevideo fetch failed ({first_err}); trying companion proxy {proxy_url.split('/')[2]} for itag={itag}")
+                    download_stream_to_file(proxy_url, dest_path)
+                    return
+                except Exception as proxy_err:
+                    logger.warning(f"Companion proxy {proxy_url.split('/')[2]} failed: {proxy_err}")
         raise
 
 
@@ -1156,7 +1166,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.8.0",
+        "version": "2.9.0",
         "cookies_detected": bool(cookie_file),
         "pot_provider_active": is_pot_server_listening(),
         "pot_script_present": os.path.exists("/opt/bgutil/build/main.js"),
