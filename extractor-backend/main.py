@@ -7,10 +7,12 @@ import yt_dlp
 import logging
 import os
 import re
+import gc
 import json
 import time
 import uuid
 import socket
+import threading
 import subprocess
 import concurrent.futures
 import tempfile
@@ -55,7 +57,7 @@ def ensure_pot_server_running() -> None:
     try:
         log_file = open("/tmp/bgutil.log", "ab")
         subprocess.Popen(
-            ["node", script_path, "--port", "4416"],
+            ["node", "--max-old-space-size=96", script_path, "--port", "4416"],
             cwd="/opt/bgutil",
             stdout=log_file,
             stderr=log_file,
@@ -435,7 +437,10 @@ def get_proxy_candidates() -> List[Optional[str]]:
     return candidates
 
 
-def run_ytdlp_with_strategies(target_url: str, base_opts: dict, download: bool = False) -> tuple:
+_YTDLP_SEMAPHORE = threading.Semaphore(1)
+
+
+def _run_ytdlp_unlocked(target_url: str, base_opts: dict, download: bool = False) -> tuple:
     """Executes yt-dlp across proxy and extraction strategies until one succeeds cleanly."""
     last_error: Optional[Exception] = None
     is_youtube = bool(extract_youtube_id(target_url)) or "youtube.com" in target_url or "youtu.be" in target_url
@@ -481,6 +486,15 @@ def run_ytdlp_with_strategies(target_url: str, base_opts: dict, download: bool =
     if last_error:
         raise last_error
     raise yt_dlp.utils.DownloadError("All YouTube extraction strategies failed.")
+
+
+def run_ytdlp_with_strategies(target_url: str, base_opts: dict, download: bool = False) -> tuple:
+    """Serializes heavy yt-dlp + Node JS runtime invocations to prevent 512MB container OOM."""
+    with _YTDLP_SEMAPHORE:
+        try:
+            return _run_ytdlp_unlocked(target_url, base_opts, download=download)
+        finally:
+            gc.collect()
 
 def _probe_innertube_player(video_id: str, ua: str, ctx: dict, opener) -> Optional[dict]:
     payload = json.dumps({
@@ -1359,7 +1373,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.13.2",
+        "version": "2.13.3",
         "cookies_detected": bool(cookie_file),
         "proxy_configured": bool(get_configured_proxy()),
         "warp_proxy_listening": is_warp_proxy_listening(),

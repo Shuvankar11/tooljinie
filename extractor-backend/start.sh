@@ -1,9 +1,12 @@
 #!/bin/sh
 set -u
 
-# 1. Start bgutil PO Token HTTP provider immediately
+export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=96}"
+export GOMEMLIMIT="${GOMEMLIMIT:-40MiB}"
+
+# 1. Start bgutil PO Token HTTP provider immediately (heap-capped for 512MB Render free tier)
 if [ -f /opt/bgutil/build/main.js ]; then
-  node /opt/bgutil/build/main.js --port 4416 >/tmp/bgutil.log 2>&1 &
+  node --max-old-space-size=96 /opt/bgutil/build/main.js --port 4416 >/tmp/bgutil.log 2>&1 &
 fi
 
 # 2. Register & start Cloudflare WARP userspace wireproxy in background (never blocks uvicorn port bind)
