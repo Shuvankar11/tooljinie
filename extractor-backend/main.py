@@ -323,13 +323,13 @@ def build_ytdlp_strategies() -> List[dict]:
     PO-token / embedded / mobile InnerTube extraction, while keeping authenticated cookies as fallback.
     """
     strategies: List[dict] = [
-        # 1. PO-token mobile + embedded players (supports up to 4K adaptive + progressive fallback)
+        # 1. Embedded players (proven cookie-less bypass over WARP/PO-token on Topic & standard tracks)
         {
-            'label': 'pot-mweb-embedded',
+            'label': 'pot-embedded',
             'js_runtimes': {'node': {}},
             'extractor_args': {
                 'youtube': {
-                    'player_client': ['mweb', 'tv_embedded', 'web_embedded'],
+                    'player_client': ['tv_embedded', 'web_embedded'],
                 }
             },
         },
@@ -925,21 +925,28 @@ def parse_invidious_height(item: dict) -> int:
 def _probe_single_invidious(instance: str, video_id: str) -> Optional[dict]:
     api_url = f"{instance}/api/v1/videos/{video_id}"
     attempts = 3 if "chocolatemoo53.com" in instance else 1
-    for attempt in range(attempts):
-        req = urllib.request.Request(
-            api_url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-                "Accept": "application/json",
-            },
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+    }
+    for proxy_url in get_proxy_candidates():
+        opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+            if proxy_url
+            else urllib.request.build_opener()
         )
-        with urllib.request.urlopen(req, timeout=14) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8"))
-                if (data.get("formatStreams") or data.get("adaptiveFormats")) and not data.get("error"):
-                    return data
-        if attempt + 1 < attempts:
-            time.sleep(0.3)
+        for attempt in range(attempts):
+            try:
+                req = urllib.request.Request(api_url, headers=headers)
+                with opener.open(req, timeout=12) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        if (data.get("formatStreams") or data.get("adaptiveFormats")) and not data.get("error"):
+                            return data
+            except Exception:
+                break
+            if attempt + 1 < attempts:
+                time.sleep(0.3)
     return None
 
 
@@ -1352,7 +1359,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.13.1",
+        "version": "2.13.2",
         "cookies_detected": bool(cookie_file),
         "proxy_configured": bool(get_configured_proxy()),
         "warp_proxy_listening": is_warp_proxy_listening(),
