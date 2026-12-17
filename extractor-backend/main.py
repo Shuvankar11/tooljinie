@@ -99,6 +99,7 @@ class FormatInfo(BaseModel):
     ext: Optional[str] = None
     resolution: Optional[str] = None
     url: str
+    proxy_url: Optional[str] = None
     download_url: Optional[str] = None
     filesize_approx: Optional[int] = None
     has_video: bool = True
@@ -111,6 +112,8 @@ class ExtractResponse(BaseModel):
     video_url: str
     download_url: Optional[str] = None
     audio_url: Optional[str] = None
+    audio_proxy_url: Optional[str] = None
+    audio_webm_proxy_url: Optional[str] = None
     duration: Optional[int] = None
     platform: Optional[str] = None
     videoId: Optional[str] = None
@@ -367,6 +370,9 @@ def build_ytdlp_strategies() -> List[dict]:
     return strategies
 
 
+_WARP_PROBE_CACHE = {"ts": 0.0, "proxy": None}
+
+
 def get_configured_proxy() -> Optional[str]:
     proxy = (
         os.environ.get("YOUTUBE_PROXY")
@@ -377,16 +383,67 @@ def get_configured_proxy() -> Optional[str]:
     return proxy or None
 
 
+def is_warp_proxy_listening() -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", 40001), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+def get_warp_proxy() -> Optional[str]:
+    """Returns local Cloudflare WARP HTTP proxy if wireproxy is active and passes an egress check."""
+    now = time.time()
+    if now - _WARP_PROBE_CACHE["ts"] < 180 and _WARP_PROBE_CACHE["ts"] > 0:
+        return _WARP_PROBE_CACHE["proxy"]
+
+    if not is_warp_proxy_listening():
+        _WARP_PROBE_CACHE.update({"ts": now - 165, "proxy": None})
+        return None
+
+    proxy_url = "http://127.0.0.1:40001"
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        )
+        req = urllib.request.Request(
+            "https://www.youtube.com/generate_204",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with opener.open(req, timeout=2.5) as resp:
+            if resp.status in (200, 204):
+                _WARP_PROBE_CACHE.update({"ts": now, "proxy": proxy_url})
+                return proxy_url
+    except Exception as e:
+        logger.debug(f"WARP egress probe failed: {e}")
+
+    _WARP_PROBE_CACHE.update({"ts": now, "proxy": None})
+    return None
+
+
+def get_proxy_candidates() -> List[Optional[str]]:
+    """Ordered unique proxy list: explicit env proxy -> healthy WARP -> direct."""
+    candidates: List[Optional[str]] = []
+    explicit = get_configured_proxy()
+    if explicit:
+        candidates.append(explicit)
+    warp = get_warp_proxy()
+    if warp and warp not in candidates:
+        candidates.append(warp)
+    candidates.append(None)
+    return candidates
+
+
 def run_ytdlp_with_strategies(target_url: str, base_opts: dict, download: bool = False) -> tuple:
-    """Executes yt-dlp across extraction strategies until one succeeds cleanly."""
+    """Executes yt-dlp across proxy and extraction strategies until one succeeds cleanly."""
     last_error: Optional[Exception] = None
     is_youtube = bool(extract_youtube_id(target_url)) or "youtube.com" in target_url or "youtu.be" in target_url
-    proxy_url = get_configured_proxy()
+    proxy_candidates = get_proxy_candidates()
 
     if not is_youtube:
         opts = dict(base_opts)
-        if proxy_url:
-            opts['proxy'] = proxy_url
+        if proxy_candidates[0]:
+            opts['proxy'] = proxy_candidates[0]
         cookie_file = find_cookie_file()
         if cookie_file:
             opts['cookiefile'] = cookie_file
@@ -394,7 +451,14 @@ def run_ytdlp_with_strategies(target_url: str, base_opts: dict, download: bool =
             info = ydl.extract_info(target_url, download=download)
             return info, (ydl.prepare_filename(info) if info else None)
 
-    for strategy in build_ytdlp_strategies():
+    strategies = build_ytdlp_strategies()
+    cookieless = [s for s in strategies if s['label'] != 'authenticated-cookies']
+    cookie_strats = [s for s in strategies if s['label'] == 'authenticated-cookies']
+
+    attempt_plan = [(p, s) for p in proxy_candidates for s in cookieless]
+    attempt_plan.extend((p, s) for p in proxy_candidates for s in cookie_strats)
+
+    for proxy_url, strategy in attempt_plan:
         opts = dict(base_opts)
         if proxy_url:
             opts['proxy'] = proxy_url
@@ -402,7 +466,8 @@ def run_ytdlp_with_strategies(target_url: str, base_opts: dict, download: bool =
             if key in strategy:
                 opts[key] = strategy[key]
         try:
-            logger.info(f"Trying yt-dlp strategy '{strategy['label']}' for {target_url}")
+            proxy_tag = "warp" if proxy_url == "http://127.0.0.1:40001" else ("proxy" if proxy_url else "direct")
+            logger.info(f"Trying yt-dlp strategy '{strategy['label']}' ({proxy_tag}) for {target_url}")
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(target_url, download=download)
                 if info:
@@ -415,6 +480,113 @@ def run_ytdlp_with_strategies(target_url: str, base_opts: dict, download: bool =
     if last_error:
         raise last_error
     raise yt_dlp.utils.DownloadError("All YouTube extraction strategies failed.")
+
+def _probe_innertube_player(video_id: str, ua: str, ctx: dict, opener) -> Optional[dict]:
+    payload = json.dumps({
+        "videoId": video_id,
+        "context": ctx,
+        "contentCheckOk": True,
+        "racyCheckOk": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": ua},
+    )
+    with opener.open(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if (data.get("playabilityStatus") or {}).get("status") != "OK":
+        return None
+    return data
+
+
+def _build_innertube_response(video_id: str, cname: str, data: dict) -> Optional[ExtractResponse]:
+    details = data.get("videoDetails") or {}
+    title = details.get("title") or "YouTube Video"
+    thumbs = (details.get("thumbnail") or {}).get("thumbnails") or []
+    thumb = thumbs[-1].get("url") if thumbs else f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg"
+    duration = int(details.get("lengthSeconds") or 0) or None
+
+    streaming = data.get("streamingData") or {}
+    prog = streaming.get("formats") or []
+    adap = streaming.get("adaptiveFormats") or []
+
+    formats: List[FormatInfo] = []
+    seen_heights = set()
+    for item in prog:
+        u = item.get("url")
+        if not u:
+            continue
+        h = item.get("height") or 360
+        seen_heights.add(h)
+        formats.append(
+            FormatInfo(
+                format_id=str(item.get("itag") or "18"),
+                format_note=f"{h}p MP4 (Video + Song)",
+                ext="mp4",
+                resolution=f"{h}p",
+                url=u,
+                download_url=f"/api/download?video_id={video_id}&quality={h}p&title={urllib.parse.quote(title)}",
+                has_video=True,
+                has_audio=True,
+            )
+        )
+
+    for item in adap:
+        u = item.get("url")
+        mime = item.get("mimeType") or ""
+        if not u:
+            continue
+        if mime.startswith("video/mp4"):
+            h = item.get("height") or 0
+            if h >= 360 and h not in seen_heights:
+                seen_heights.add(h)
+                formats.append(
+                    FormatInfo(
+                        format_id=str(item.get("itag") or ""),
+                        format_note=f"{h}p HD (Video + Song MP4)",
+                        ext="mp4",
+                        resolution=f"{h}p",
+                        url=u,
+                        download_url=f"/api/download?video_id={video_id}&quality={h}p&title={urllib.parse.quote(title)}",
+                        has_video=True,
+                        has_audio=True,
+                    )
+                )
+
+    formats.sort(key=lambda x: int(re.sub(r'\D', '', x.resolution or '0') or 0), reverse=True)
+    audio_items = [a for a in adap if a.get("url") and (a.get("mimeType") or "").startswith("audio/")]
+    if audio_items:
+        best_a = max(audio_items, key=lambda x: x.get("bitrate") or 0)
+        formats.append(
+            FormatInfo(
+                format_id="audio",
+                format_note="MP3 Audio (High Quality)",
+                ext="mp3",
+                resolution="Audio",
+                url=best_a["url"],
+                download_url=f"/api/download?video_id={video_id}&quality=audio&title={urllib.parse.quote(title)}",
+                has_video=False,
+                has_audio=True,
+            )
+        )
+
+    if not formats:
+        return None
+
+    return ExtractResponse(
+        success=True,
+        title=title,
+        thumbnail=thumb,
+        video_url=formats[0].url,
+        download_url=f"/api/download?video_id={video_id}&quality=1080p&title={urllib.parse.quote(title)}",
+        audio_url=formats[-1].url if audio_items else None,
+        duration=duration,
+        platform=f"YouTube ({cname} InnerTube)",
+        videoId=video_id,
+        formats=formats,
+    )
+
 
 def fallback_youtube_innertube(video_id: str) -> Optional[ExtractResponse]:
     """Direct InnerTube fallback using embedded, Android, and iOS player endpoints."""
@@ -482,117 +654,23 @@ def fallback_youtube_innertube(video_id: str) -> Optional[ExtractResponse]:
         ),
     ]
 
-    proxy_url = get_configured_proxy()
-    opener = (
-        urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-        if proxy_url
-        else urllib.request.build_opener()
-    )
-
-    for cname, ua, ctx in clients:
-        try:
-            payload = json.dumps({
-                "videoId": video_id,
-                "context": ctx,
-                "contentCheckOk": True,
-                "racyCheckOk": True,
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                data=payload,
-                headers={"Content-Type": "application/json", "User-Agent": ua},
-            )
-            with opener.open(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            if (data.get("playabilityStatus") or {}).get("status") != "OK":
+    for proxy_url in get_proxy_candidates():
+        opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+            if proxy_url
+            else urllib.request.build_opener()
+        )
+        for cname, ua, ctx in clients:
+            try:
+                data = _probe_innertube_player(video_id, ua, ctx, opener)
+                if not data:
+                    continue
+                result = _build_innertube_response(video_id, cname, data)
+                if result:
+                    return result
+            except Exception as e:
+                logger.warning(f"InnerTube {cname} fallback failed: {e}")
                 continue
-
-            details = data.get("videoDetails") or {}
-            title = details.get("title") or "YouTube Video"
-            thumbs = (details.get("thumbnail") or {}).get("thumbnails") or []
-            thumb = thumbs[-1].get("url") if thumbs else f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg"
-            duration = int(details.get("lengthSeconds") or 0) or None
-
-            streaming = data.get("streamingData") or {}
-            prog = streaming.get("formats") or []
-            adap = streaming.get("adaptiveFormats") or []
-
-            formats: List[FormatInfo] = []
-            seen_heights = set()
-            for item in prog:
-                u = item.get("url")
-                if not u:
-                    continue
-                h = item.get("height") or 360
-                seen_heights.add(h)
-                formats.append(
-                    FormatInfo(
-                        format_id=str(item.get("itag") or "18"),
-                        format_note=f"{h}p MP4 (Video + Song)",
-                        ext="mp4",
-                        resolution=f"{h}p",
-                        url=u,
-                        download_url=f"/api/download?video_id={video_id}&quality={h}p&title={urllib.parse.quote(title)}",
-                        has_video=True,
-                        has_audio=True,
-                    )
-                )
-
-            for item in adap:
-                u = item.get("url")
-                mime = item.get("mimeType") or ""
-                if not u:
-                    continue
-                if mime.startswith("video/mp4"):
-                    h = item.get("height") or 0
-                    if h >= 360 and h not in seen_heights:
-                        seen_heights.add(h)
-                        formats.append(
-                            FormatInfo(
-                                format_id=str(item.get("itag") or ""),
-                                format_note=f"{h}p HD (Video + Song MP4)",
-                                ext="mp4",
-                                resolution=f"{h}p",
-                                url=u,
-                                download_url=f"/api/download?video_id={video_id}&quality={h}p&title={urllib.parse.quote(title)}",
-                                has_video=True,
-                                has_audio=True,
-                            )
-                        )
-
-            formats.sort(key=lambda x: int(re.sub(r'\D', '', x.resolution or '0') or 0), reverse=True)
-            audio_items = [a for a in adap if a.get("url") and (a.get("mimeType") or "").startswith("audio/")]
-            if audio_items:
-                best_a = max(audio_items, key=lambda x: x.get("bitrate") or 0)
-                formats.append(
-                    FormatInfo(
-                        format_id="audio",
-                        format_note="MP3 Audio (High Quality)",
-                        ext="mp3",
-                        resolution="Audio",
-                        url=best_a["url"],
-                        download_url=f"/api/download?video_id={video_id}&quality=audio&title={urllib.parse.quote(title)}",
-                        has_video=False,
-                        has_audio=True,
-                    )
-                )
-
-            if formats:
-                return ExtractResponse(
-                    success=True,
-                    title=title,
-                    thumbnail=thumb,
-                    video_url=formats[0].url,
-                    download_url=f"/api/download?video_id={video_id}&quality=1080p&title={urllib.parse.quote(title)}",
-                    audio_url=formats[-1].url if audio_items else None,
-                    duration=duration,
-                    platform=f"YouTube ({cname} InnerTube)",
-                    videoId=video_id,
-                    formats=formats,
-                )
-        except Exception as e:
-            logger.warning(f"InnerTube {cname} fallback failed: {e}")
-            continue
     return None
 
 def download_media_with_ytdlp(video_id_or_url: str, quality: str = "1080p", format_id: Optional[str] = None) -> dict:
@@ -844,18 +922,22 @@ def parse_invidious_height(item: dict) -> int:
 
 def _probe_single_invidious(instance: str, video_id: str) -> Optional[dict]:
     api_url = f"{instance}/api/v1/videos/{video_id}"
-    req = urllib.request.Request(
-        api_url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-            "Accept": "application/json",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=14) as resp:
-        if resp.status == 200:
-            data = json.loads(resp.read().decode("utf-8"))
-            if (data.get("formatStreams") or data.get("adaptiveFormats")) and not data.get("error"):
-                return data
+    attempts = 3 if "chocolatemoo53.com" in instance else 1
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            api_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=14) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                if (data.get("formatStreams") or data.get("adaptiveFormats")) and not data.get("error"):
+                    return data
+        if attempt + 1 < attempts:
+            time.sleep(0.3)
     return None
 
 
@@ -931,7 +1013,7 @@ def download_via_invidious(video_id: str, quality: str, out_base: str, is_audio:
         if is_audio:
             if not audio_candidates:
                 return None
-            download_stream_to_file(audio_candidates[0]["url"], tmp_audio)
+            _download_with_invidious_proxy_fallback(audio_candidates[0]["url"], tmp_audio, video_id)
             final_mp3 = f"{out_base}.mp3"
             subprocess.run(
                 ["ffmpeg", "-y", "-i", tmp_audio, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", final_mp3],
@@ -967,8 +1049,8 @@ def download_via_invidious(video_id: str, quality: str, out_base: str, is_audio:
             chosen_v = pool[0]
             chosen_a = audio_candidates[0]
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-                fv = ex.submit(download_stream_to_file, chosen_v["url"], tmp_video)
-                fa = ex.submit(download_stream_to_file, chosen_a["url"], tmp_audio)
+                fv = ex.submit(_download_with_invidious_proxy_fallback, chosen_v["url"], tmp_video, video_id)
+                fa = ex.submit(_download_with_invidious_proxy_fallback, chosen_a["url"], tmp_audio, video_id)
                 fv.result()
                 fa.result()
 
@@ -1009,6 +1091,27 @@ def download_via_invidious(video_id: str, quality: str, out_base: str, is_audio:
     return None
 
 
+def _extract_issuer_host(stream_url: Optional[str]) -> Optional[str]:
+    if not stream_url:
+        return None
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(stream_url).query)
+        issuer = (qs.get("issuer") or [None])[0]
+        if issuer and issuer.endswith(".chocolatemoo53.com"):
+            return issuer
+    except Exception:
+        pass
+    return None
+
+
+def _build_invidious_companion_proxy(video_id: str, itag: Optional[str], stream_url: Optional[str] = None) -> Optional[str]:
+    clean_itag = str(itag or "").strip()
+    if not re.fullmatch(r"\d{1,4}", clean_itag):
+        return None
+    issuer = _extract_issuer_host(stream_url) or "yt-comp2.chocolatemoo53.com"
+    return f"https://{issuer}/companion/latest_version?id={video_id}&itag={clean_itag}&local=true"
+
+
 def fallback_youtube_invidious(video_id: str) -> Optional[ExtractResponse]:
     """Fallback resolver using live Invidious instances (supports both progressive & adaptive HD)."""
     data = fetch_invidious_raw(video_id)
@@ -1033,6 +1136,7 @@ def fallback_youtube_invidious(video_id: str) -> Optional[ExtractResponse]:
             ext=f.get("container") or "mp4",
             resolution=f"{h}p MP4",
             url=f_url,
+            proxy_url=_build_invidious_companion_proxy(video_id, f.get("itag"), f_url),
             download_url=f"/api/download?video_id={video_id}&quality={h}p&title={urllib.parse.quote(title)}",
             has_video=True,
             has_audio=True,
@@ -1054,6 +1158,7 @@ def fallback_youtube_invidious(video_id: str) -> Optional[ExtractResponse]:
                 ext="mp4" if is_mp4 else "webm",
                 resolution=f"{h}p",
                 url=f_url,
+                proxy_url=_build_invidious_companion_proxy(video_id, a.get("itag"), f_url),
                 download_url=f"/api/download?video_id={video_id}&quality={h}p&title={urllib.parse.quote(title)}",
                 has_video=True,
                 has_audio=True,
@@ -1069,14 +1174,19 @@ def fallback_youtube_invidious(video_id: str) -> Optional[ExtractResponse]:
         key=lambda a: (1 if "audio/mp4" in (a.get("type") or "").lower() else 0, int(a.get("bitrate") or 0)),
         reverse=True,
     )
-    if audio_streams:
+    best_audio = audio_streams[0] if audio_streams else None
+    best_webm_audio = next((a for a in audio_streams if "audio/webm" in (a.get("type") or "").lower()), None)
+    audio_proxy = _build_invidious_companion_proxy(video_id, best_audio.get("itag"), best_audio.get("url")) if best_audio else None
+    audio_webm_proxy = _build_invidious_companion_proxy(video_id, best_webm_audio.get("itag"), best_webm_audio.get("url")) if best_webm_audio else None
+    if best_audio:
         formats.append(
             FormatInfo(
                 format_id="audio",
                 format_note="MP3 Audio (High Quality)",
                 ext="mp3",
                 resolution="Audio",
-                url=audio_streams[0]["url"],
+                url=best_audio["url"],
+                proxy_url=audio_proxy,
                 download_url=f"/api/download?video_id={video_id}&quality=audio&title={urllib.parse.quote(title)}",
                 has_video=False,
                 has_audio=True,
@@ -1092,7 +1202,9 @@ def fallback_youtube_invidious(video_id: str) -> Optional[ExtractResponse]:
         thumbnail=thumb,
         video_url=formats[0].url,
         download_url=f"/api/download?video_id={video_id}&quality=1080p&title={urllib.parse.quote(title)}",
-        audio_url=audio_streams[0]["url"] if audio_streams else None,
+        audio_url=best_audio["url"] if best_audio else None,
+        audio_proxy_url=audio_proxy,
+        audio_webm_proxy_url=audio_webm_proxy,
         duration=duration,
         platform="YouTube (Invidious Gateway)",
         videoId=video_id,
@@ -1130,10 +1242,17 @@ def _download_with_invidious_proxy_fallback(stream_url: str, dest_path: str, vid
     except Exception as first_err:
         itag = _extract_itag(stream_url)
         if itag and re.fullmatch(r"[\w-]{11}", video_id):
+            issuer = _extract_issuer_host(stream_url)
+            hosts = [
+                *( [issuer] if issuer else [] ),
+                "yt-comp2.chocolatemoo53.com",
+                "yt-comp4.chocolatemoo53.com",
+                "yt-comp3.chocolatemoo53.com",
+                "yt-comp1.chocolatemoo53.com",
+            ]
             proxy_candidates = [
-                f"https://yt-comp4.chocolatemoo53.com/companion/latest_version?id={video_id}&itag={itag}&local=true",
-                f"https://yt-comp3.chocolatemoo53.com/companion/latest_version?id={video_id}&itag={itag}&local=true",
-                f"https://yt-comp2.chocolatemoo53.com/companion/latest_version?id={video_id}&itag={itag}&local=true",
+                f"https://{h}/companion/latest_version?id={video_id}&itag={itag}&local=true"
+                for h in list(dict.fromkeys(hosts))
             ]
             for proxy_url in proxy_candidates:
                 try:
@@ -1231,15 +1350,17 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.12.0",
+        "version": "2.13.0",
         "cookies_detected": bool(cookie_file),
         "proxy_configured": bool(get_configured_proxy()),
+        "warp_proxy_listening": is_warp_proxy_listening(),
+        "warp_tunnel_healthy": bool(get_warp_proxy()),
         "pot_provider_active": is_pot_server_listening(),
         "pot_script_present": os.path.exists("/opt/bgutil/build/main.js"),
         "pot_log_tail": bgutil_log,
         "gemini_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
         "cookie_warning": "YOUTUBE_COOKIES contains only comment header lines. Please export cookies while viewing youtube.com." if has_empty_header else None,
-        "mode": "Full-Speed Multi-Threaded Extraction with PO-Token, Direct Mux & Invidious Strategies"
+        "mode": "Full-Speed Multi-Threaded Extraction with WARP, PO-Token, Direct Mux & Invidious Strategies"
     }
 
 @app.post("/api/prepare-download")
@@ -1373,9 +1494,10 @@ def stream_mux_direct(
 
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
     hosts = [
+        "yt-comp2.chocolatemoo53.com",
         "yt-comp4.chocolatemoo53.com",
         "yt-comp3.chocolatemoo53.com",
-        "yt-comp2.chocolatemoo53.com",
+        "yt-comp1.chocolatemoo53.com",
     ]
 
     proc = None

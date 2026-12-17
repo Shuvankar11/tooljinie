@@ -68,14 +68,26 @@ function parseHeight(item: InvidiousStreamRaw): number {
   return m2 ? Number(m2[1]) : 0;
 }
 
-function buildCompanionProxyUrl(instanceBase: string, videoId: string, itag?: string | number): string | undefined {
+function extractIssuerHost(streamUrl?: string): string | undefined {
+  if (!streamUrl) return undefined;
+  const match = streamUrl.match(/[?&]issuer=([a-z0-9.-]+\.chocolatemoo53\.com)/i);
+  return match?.[1];
+}
+
+function buildCompanionProxyUrl(
+  instanceBase: string,
+  videoId: string,
+  itag?: string | number,
+  streamUrl?: string
+): string | undefined {
   const cleanItag = String(itag || '').trim();
   if (!/^\d{1,4}$/.test(cleanItag)) return undefined;
   const cleanBase = instanceBase.replace(/\/$/, '');
-  // yt.chocolatemoo53.com/latest_version sends 302 without ACAO header, whereas yt-comp2..4
+  // yt.chocolatemoo53.com/latest_version sends 302 without ACAO header, whereas yt-comp1..4
   // companion endpoints emit Access-Control-Allow-Origin: * on every hop for browser fetch().
   if (cleanBase === 'https://yt.chocolatemoo53.com') {
-    return `https://yt-comp4.chocolatemoo53.com/companion/latest_version?id=${encodeURIComponent(videoId)}&itag=${cleanItag}&local=true`;
+    const issuerHost = extractIssuerHost(streamUrl) || 'yt-comp2.chocolatemoo53.com';
+    return `https://${issuerHost}/companion/latest_version?id=${encodeURIComponent(videoId)}&itag=${cleanItag}&local=true`;
   }
   return `${cleanBase}/latest_version?id=${encodeURIComponent(videoId)}&itag=${cleanItag}&local=true`;
 }
@@ -93,20 +105,31 @@ async function fetchWithAbort(url: string, timeoutMs: number): Promise<Response>
 async function probeInvidiousInstance(
   baseUrl: string,
   videoId: string,
-  timeoutMs = 18000
+  timeoutMs = 12000
 ): Promise<{ instanceBase: string; payload: InvidiousVideoPayload } | null> {
-  try {
-    const cleanBase = baseUrl.replace(/\/$/, '');
-    const res = await fetchWithAbort(`${cleanBase}/api/v1/videos/${videoId}`, timeoutMs);
-    if (!res.ok) return null;
-    const data = (await res.json()) as InvidiousVideoPayload;
-    if (data && !data.error && ((data.formatStreams?.length || 0) > 0 || (data.adaptiveFormats?.length || 0) > 0)) {
-      return { instanceBase: cleanBase, payload: data };
+  const cleanBase = baseUrl.replace(/\/$/, '');
+  const maxAttempts = cleanBase === 'https://yt.chocolatemoo53.com' ? 3 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const res = await fetchWithAbort(`${cleanBase}/api/v1/videos/${videoId}`, timeoutMs);
+      if (res.ok) {
+        const data = (await res.json()) as InvidiousVideoPayload;
+        if (
+          data &&
+          !data.error &&
+          ((data.formatStreams?.length || 0) > 0 || (data.adaptiveFormats?.length || 0) > 0)
+        ) {
+          return { instanceBase: cleanBase, payload: data };
+        }
+      }
+    } catch {
+      // Retry on transient companion/network failure
     }
-    return null;
-  } catch {
-    return null;
+    if (attempt + 1 < maxAttempts) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
   }
+  return null;
 }
 
 async function discoverInvidiousInstances(): Promise<string[]> {
@@ -136,7 +159,7 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
   const videoId = extractYouTubeVideoId(rawUrl);
   if (!videoId) return null;
 
-  let winner = await probeInvidiousInstance('https://yt.chocolatemoo53.com', videoId, 20000);
+  let winner = await probeInvidiousInstance('https://yt.chocolatemoo53.com', videoId, 10000);
 
   if (!winner) {
     const extraInstances = (await discoverInvidiousInstances()).filter(
@@ -176,7 +199,7 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
       ext: f.container || 'mp4',
       resolution: `${h}p MP4`,
       url: f.url,
-      proxy_url: buildCompanionProxyUrl(instanceBase, videoId, f.itag),
+      proxy_url: buildCompanionProxyUrl(instanceBase, videoId, f.itag, f.url),
       filesize_approx: extractApproxSize(f),
       has_video: true,
       has_audio: true,
@@ -209,7 +232,7 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
         ext: isMp4 ? 'mp4' : 'webm',
         resolution: `${h}p`,
         url: a.url,
-        proxy_url: buildCompanionProxyUrl(instanceBase, videoId, a.itag),
+        proxy_url: buildCompanionProxyUrl(instanceBase, videoId, a.itag, a.url),
         filesize_approx: extractApproxSize(a),
         has_video: true,
         has_audio: true,
@@ -232,9 +255,11 @@ export async function extractViaBrowserInvidious(rawUrl: string): Promise<Browse
 
   const bestAudio = audioStreams[0];
   const bestWebmAudio = audioStreams.find((a) => (a.type || '').toLowerCase().includes('audio/webm'));
-  const audioProxyUrl = bestAudio ? buildCompanionProxyUrl(instanceBase, videoId, bestAudio.itag) : undefined;
+  const audioProxyUrl = bestAudio
+    ? buildCompanionProxyUrl(instanceBase, videoId, bestAudio.itag, bestAudio.url)
+    : undefined;
   const audioWebmProxyUrl = bestWebmAudio
-    ? buildCompanionProxyUrl(instanceBase, videoId, bestWebmAudio.itag)
+    ? buildCompanionProxyUrl(instanceBase, videoId, bestWebmAudio.itag, bestWebmAudio.url)
     : undefined;
   const formats: BrowserFormatItem[] = [...videoFormats];
   if (bestAudio?.url) {
