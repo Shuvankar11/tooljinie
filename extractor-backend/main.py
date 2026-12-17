@@ -323,13 +323,13 @@ def build_ytdlp_strategies() -> List[dict]:
     PO-token / embedded / mobile InnerTube extraction, while keeping authenticated cookies as fallback.
     """
     strategies: List[dict] = [
-        # 1. Embedded players (frequently succeed on Topic/Music tracks with PO-token)
+        # 1. PO-token mobile + embedded players (supports up to 4K adaptive + progressive fallback)
         {
-            'label': 'pot-embedded',
+            'label': 'pot-mweb-embedded',
             'js_runtimes': {'node': {}},
             'extractor_args': {
                 'youtube': {
-                    'player_client': ['tv_embedded', 'web_embedded'],
+                    'player_client': ['mweb', 'tv_embedded', 'web_embedded'],
                 }
             },
         },
@@ -410,14 +410,15 @@ def get_warp_proxy() -> Optional[str]:
             "https://www.youtube.com/generate_204",
             headers={"User-Agent": "Mozilla/5.0"},
         )
-        with opener.open(req, timeout=2.5) as resp:
+        with opener.open(req, timeout=5.0) as resp:
             if resp.status in (200, 204):
                 _WARP_PROBE_CACHE.update({"ts": now, "proxy": proxy_url})
                 return proxy_url
     except Exception as e:
         logger.debug(f"WARP egress probe failed: {e}")
 
-    _WARP_PROBE_CACHE.update({"ts": now, "proxy": None})
+    # Only negative-cache briefly so a slow initial handshake recovers within 15s
+    _WARP_PROBE_CACHE.update({"ts": now - 165, "proxy": None})
     return None
 
 
@@ -745,9 +746,10 @@ def download_media_with_ytdlp(video_id_or_url: str, quality: str = "1080p", form
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        'concurrent_fragment_downloads': 8,
-        'buffersize': 1024 * 1024,
-        'http_chunk_size': 10485760,
+        'concurrent_fragment_downloads': 3,
+        'buffersize': 256 * 1024,
+        'http_chunk_size': 2097152,
+        'socket_timeout': 12,
         'retries': 3,
     }
 
@@ -1350,7 +1352,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.13.0",
+        "version": "2.13.1",
         "cookies_detected": bool(cookie_file),
         "proxy_configured": bool(get_configured_proxy()),
         "warp_proxy_listening": is_warp_proxy_listening(),

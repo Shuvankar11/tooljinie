@@ -22,6 +22,9 @@ start_warp_proxy() {
   fi
 
   if [ -f /tmp/wgcf-profile.conf ]; then
+    if ! grep -q "PersistentKeepalive" /tmp/wgcf-profile.conf; then
+      printf "\nPersistentKeepalive = 25\n" >> /tmp/wgcf-profile.conf
+    fi
     cat > /tmp/wireproxy.conf <<'EOF'
 WGConfig = /tmp/wgcf-profile.conf
 
