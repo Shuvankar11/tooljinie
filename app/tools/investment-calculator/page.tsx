@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useState, useMemo } from 'react';
 import { TrendingUp, ArrowLeft, RotateCcw, PieChart } from 'lucide-react';
 import Link from 'next/link';
@@ -78,6 +80,7 @@ export default function InvestmentCalculatorPage() {
   };
 
   return (
+    <ToolGuard toolId="investment-calculator">
     <div className="max-w-5xl mx-auto px-4 py-8">
       <Link
         href="/"
@@ -337,5 +340,6 @@ export default function InvestmentCalculatorPage() {
         </div>
       </div>
     </div>
+    </ToolGuard>
   );
 }

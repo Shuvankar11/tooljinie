@@ -16,6 +16,10 @@ import {
   Image,
   Instagram,
   MessageCircle,
+  Calendar,
+  Award,
+  LayoutTemplate,
+  PenTool,
   type LucideIcon,
 } from 'lucide-react';
 
@@ -202,6 +206,48 @@ export const allTools: Tool[] = [
     href: '/tools/insta-caption-generator',
     badge: 'AI Powered',
   },
+
+  // CATEGORY 5: Print & Design Studio
+  {
+    id: 'calendar-maker',
+    name: 'Calendar Maker',
+    description: 'Create custom Hindi & English printable calendars (1-page or 12-page) with shop details & photo.',
+    category: 'Print & Design',
+    categorySlug: 'design',
+    icon: Calendar,
+    href: '/tools/calendar-maker',
+    badge: 'New',
+  },
+  {
+    id: 'certificate-maker',
+    name: 'Certificate Maker',
+    description: 'Design print-ready certificates for institutes, events, and awards in 1 minute.',
+    category: 'Print & Design',
+    categorySlug: 'design',
+    icon: Award,
+    href: '/tools/certificate-maker',
+    badge: 'New',
+  },
+  {
+    id: 'banner-maker',
+    name: 'Banner / Flex Maker',
+    description: 'Create custom shop banners, promotional posters, and flex designs in PNG or PDF.',
+    category: 'Print & Design',
+    categorySlug: 'design',
+    icon: LayoutTemplate,
+    href: '/tools/banner-maker',
+    badge: 'New',
+  },
+  {
+    id: 'text-to-handwriting',
+    name: 'Text to Handwriting',
+    description: 'Convert typed notes into realistic handwritten ruled notebook pages and export PDF/PNG.',
+    category: 'Print & Design',
+    categorySlug: 'design',
+    icon: PenTool,
+    href: '/tools/text-to-handwriting',
+    badge: 'New',
+  },
 ];
 
 export const toolCategories: ToolCategory[] = [
@@ -209,6 +255,11 @@ export const toolCategories: ToolCategory[] = [
     name: 'Financial & Utility',
     slug: 'financial',
     tools: allTools.filter((t) => t.categorySlug === 'financial'),
+  },
+  {
+    name: 'Print & Design',
+    slug: 'design',
+    tools: allTools.filter((t) => t.categorySlug === 'design'),
   },
   {
     name: 'Media & File',

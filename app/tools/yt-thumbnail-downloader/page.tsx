@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useState } from 'react';
 import {
   Image as ImageIcon,
@@ -82,6 +84,7 @@ export default function YtThumbnailDownloaderPage() {
   };
 
   return (
+    <ToolGuard toolId="yt-thumbnail-downloader">
     <div className="max-w-5xl mx-auto px-4 py-8">
       <Link
         href="/"
@@ -206,5 +209,6 @@ export default function YtThumbnailDownloaderPage() {
         </div>
       )}
     </div>
+    </ToolGuard>
   );
 }

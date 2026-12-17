@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useState, useRef, useEffect } from 'react';
 import {
   ImageDown,
@@ -155,6 +157,7 @@ export default function ImageCompressorPage() {
   };
 
   return (
+    <ToolGuard toolId="image-compressor">
     <div className="max-w-5xl mx-auto px-4 py-8">
       <Link
         href="/"
@@ -376,5 +379,6 @@ export default function ImageCompressorPage() {
         })}
       </div>
     </div>
+    </ToolGuard>
   );
 }

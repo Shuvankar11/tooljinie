@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useState } from 'react';
 import {
   Code2,
@@ -133,6 +135,7 @@ Explain the optimizations made and provide the refactored code.`;
   };
 
   return (
+    <ToolGuard toolId="code-assistant">
     <div className="max-w-5xl mx-auto px-4 py-8">
       <Link
         href="/"
@@ -333,5 +336,6 @@ Explain the optimizations made and provide the refactored code.`;
         </div>
       </div>
     </div>
+    </ToolGuard>
   );
 }

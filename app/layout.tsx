@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { ThemeProvider } from '@/components/ThemeProvider';
+import { FeatureFlagsProvider } from '@/components/FeatureFlagsProvider';
 import Sidebar from '@/components/Sidebar';
 import './globals.css';
 
@@ -22,10 +23,12 @@ export default function RootLayout({
     <html lang="en" suppressHydrationWarning>
       <body className="antialiased bg-slate-50 dark:bg-[#0b0f19] text-slate-900 dark:text-slate-100 min-h-screen">
         <ThemeProvider>
-          <Sidebar />
-          <main className="lg:ml-64 min-h-screen pt-14 lg:pt-0">
-            {children}
-          </main>
+          <FeatureFlagsProvider>
+            <Sidebar />
+            <main className="lg:ml-64 min-h-screen pt-14 lg:pt-0">
+              {children}
+            </main>
+          </FeatureFlagsProvider>
         </ThemeProvider>
       </body>
     </html>

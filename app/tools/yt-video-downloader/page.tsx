@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useEffect, useState } from 'react';
 import {
   Youtube,
@@ -479,6 +481,7 @@ export default function YtVideoDownloaderPage() {
     '1080p';
 
   return (
+    <ToolGuard toolId="yt-video-downloader">
     <div className="max-w-4xl mx-auto px-4 sm:px-6 py-8 space-y-8">
       {/* Back Link */}
       <Link
@@ -784,5 +787,6 @@ export default function YtVideoDownloaderPage() {
         </p>
       </div>
     </div>
+    </ToolGuard>
   );
 }

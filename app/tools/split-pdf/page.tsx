@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useState, useRef } from 'react';
 import {
   Scissors,
@@ -119,6 +121,7 @@ export default function SplitPdfPage() {
   };
 
   return (
+    <ToolGuard toolId="split-pdf">
     <div className="max-w-4xl mx-auto px-4 py-8">
       <Link
         href="/"
@@ -294,5 +297,6 @@ export default function SplitPdfPage() {
         </div>
       )}
     </div>
+    </ToolGuard>
   );
 }

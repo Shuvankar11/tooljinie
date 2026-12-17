@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useState, useMemo } from 'react';
 import { Home, ArrowLeft, RotateCcw, PieChart, IndianRupee } from 'lucide-react';
 import Link from 'next/link';
@@ -46,6 +48,7 @@ export default function EmiCalculatorPage() {
   };
 
   return (
+    <ToolGuard toolId="emi-calculator">
     <div className="max-w-4xl mx-auto px-4 py-8">
       <Link
         href="/"
@@ -250,5 +253,6 @@ export default function EmiCalculatorPage() {
         </div>
       </div>
     </div>
+    </ToolGuard>
   );
 }

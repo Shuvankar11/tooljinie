@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useState, useMemo } from 'react';
 import { Landmark, ArrowLeft, RotateCcw, CheckCircle, AlertCircle } from 'lucide-react';
 import Link from 'next/link';
@@ -130,6 +132,7 @@ export default function TaxCalculatorPage() {
   };
 
   return (
+    <ToolGuard toolId="tax-calculator">
     <div className="max-w-5xl mx-auto px-4 py-8">
       <Link
         href="/"
@@ -360,5 +363,6 @@ export default function TaxCalculatorPage() {
         </div>
       </div>
     </div>
+    </ToolGuard>
   );
 }

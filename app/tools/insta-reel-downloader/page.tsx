@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useEffect, useState } from 'react';
 import {
   Instagram,
@@ -184,6 +186,7 @@ export default function InstaReelDownloaderPage() {
   };
 
   return (
+    <ToolGuard toolId="insta-reel-downloader">
     <div className="max-w-4xl mx-auto px-4 sm:px-6 py-8 space-y-8">
       {/* Back Link */}
       <Link
@@ -362,5 +365,6 @@ export default function InstaReelDownloaderPage() {
         </p>
       </div>
     </div>
+    </ToolGuard>
   );
 }

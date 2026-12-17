@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useState } from 'react';
 import {
   MessageCircle,
@@ -90,6 +92,7 @@ Do not add conversational preamble. Return only the captions.`;
   };
 
   return (
+    <ToolGuard toolId="insta-caption-generator">
     <div className="max-w-4xl mx-auto px-4 py-8">
       <Link
         href="/"
@@ -286,5 +289,6 @@ Do not add conversational preamble. Return only the captions.`;
         </div>
       </div>
     </div>
+    </ToolGuard>
   );
 }

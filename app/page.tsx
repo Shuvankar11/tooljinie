@@ -20,22 +20,54 @@ import {
   ChevronRight,
   SlidersHorizontal,
 } from 'lucide-react';
-import { allTools, toolCategories, type Tool } from '@/lib/tools';
+import { allTools, type Tool } from '@/lib/tools';
+import { useFeatureFlags } from '@/components/FeatureFlagsProvider';
 
 export default function HomePage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
+  const { checkToolEnabled } = useFeatureFlags();
 
-  const filterTabs = [
-    { id: 'all', label: 'All Tools', count: 17 },
-    { id: 'financial', label: 'Calculators', count: 6 },
-    { id: 'media', label: 'Media & PDF', count: 4 },
-    { id: 'ai', label: 'AI Tools', count: 3 },
-    { id: 'social', label: 'Social Media', count: 4 },
-  ];
+  const activeTools = useMemo(
+    () => allTools.filter((t) => checkToolEnabled(t.id, t.categorySlug)),
+    [checkToolEnabled]
+  );
+
+  const filterTabs = useMemo(
+    () =>
+      [
+        { id: 'all', label: 'All Tools', count: activeTools.length },
+        {
+          id: 'financial',
+          label: 'Calculators',
+          count: activeTools.filter((t) => t.categorySlug === 'financial').length,
+        },
+        {
+          id: 'design',
+          label: 'Print & Design',
+          count: activeTools.filter((t) => t.categorySlug === 'design').length,
+        },
+        {
+          id: 'media',
+          label: 'Media & PDF',
+          count: activeTools.filter((t) => t.categorySlug === 'media').length,
+        },
+        {
+          id: 'ai',
+          label: 'AI Tools',
+          count: activeTools.filter((t) => t.categorySlug === 'ai').length,
+        },
+        {
+          id: 'social',
+          label: 'Social Media',
+          count: activeTools.filter((t) => t.categorySlug === 'social').length,
+        },
+      ].filter((tab) => tab.id === 'all' || tab.count > 0),
+    [activeTools]
+  );
 
   const filteredTools = useMemo(() => {
-    return allTools.filter((tool) => {
+    return activeTools.filter((tool) => {
       const matchesSearch =
         !searchQuery.trim() ||
         tool.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -47,7 +79,7 @@ export default function HomePage() {
 
       return matchesSearch && matchesCategory;
     });
-  }, [searchQuery, selectedCategory]);
+  }, [activeTools, searchQuery, selectedCategory]);
 
   return (
     <div className="min-h-screen px-4 sm:px-8 py-8 max-w-7xl mx-auto space-y-10">
@@ -78,7 +110,7 @@ export default function HomePage() {
           <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-400" />
           <input
             type="text"
-            placeholder="Search all 17 tools (e.g., PDF, EMI, Compressor, AI)..."
+            placeholder={`Search all ${activeTools.length} tools (e.g., Calendar, PDF, EMI, AI)...`}
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="w-full pl-12 pr-4 py-3.5 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white placeholder-slate-400 shadow-sm hover:border-blue-400 focus:outline-none focus:ring-4 focus:ring-blue-500/10 focus:border-blue-600 transition-all text-sm sm:text-base"
@@ -101,8 +133,10 @@ export default function HomePage() {
             <Calculator className="w-5 h-5" />
           </div>
           <div>
-            <div className="text-lg font-bold text-slate-900 dark:text-white">17 Tools</div>
-            <div className="text-xs text-slate-500 dark:text-slate-400">4 Full Suites</div>
+            <div className="text-lg font-bold text-slate-900 dark:text-white">{activeTools.length} Tools</div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">
+              {filterTabs.length - 1} Active Suites
+            </div>
           </div>
         </div>
 
@@ -183,6 +217,8 @@ export default function HomePage() {
                       className={`text-[10px] px-2 py-0.5 rounded-full font-bold uppercase tracking-wider ${
                         tool.badge === 'AI Powered'
                           ? 'bg-purple-100 dark:bg-purple-900/40 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
+                          : tool.badge === 'New'
+                          ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
                           : 'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
                       }`}
                     >

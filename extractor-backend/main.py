@@ -2,7 +2,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse, RedirectResponse, JSONResponse
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Any, Dict, Optional, List
 import yt_dlp
 import logging
 import os
@@ -20,23 +20,56 @@ import urllib.request
 import urllib.error
 import urllib.parse
 
+from admin_security import (
+    enforce_rate_limit,
+    get_authenticated_admin,
+    get_cookie_name,
+    get_feature_flags_config,
+    is_admin_configured,
+    is_https_request,
+    is_tool_enabled,
+    create_admin_session_token,
+    revoke_session_jti,
+    update_feature_flags_config,
+    verify_admin_csrf,
+    verify_admin_password,
+)
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("extractor-backend")
 
 app = FastAPI(
     title="ToolJinie Media Extractor API",
     description="Full-Speed Direct Media Extraction and Downloader engine using yt-dlp with auto-fallbacks.",
-    version="2.1.0"
+    version="2.14.0"
 )
 
-# Configure CORS to allow all origins
+# Strict CORS origin allowlist supporting credentialed admin cookies
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "https://tooljinie.de5.net",
+        "https://shuvankar11.github.io",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ],
+    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-CSRF-Token"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if request.url.path.startswith("/api/admin"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 # Local Temporary Cache for Ultra-Fast Multi-Threaded Downloads
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "tooljinie_media_cache")
@@ -1373,7 +1406,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.13.3",
+        "version": "2.14.0",
         "cookies_detected": bool(cookie_file),
         "proxy_configured": bool(get_configured_proxy()),
         "warp_proxy_listening": is_warp_proxy_listening(),
@@ -1387,17 +1420,22 @@ def read_root():
     }
 
 @app.post("/api/prepare-download")
-def prepare_download(payload: PrepareDownloadRequest):
+def prepare_download(payload: PrepareDownloadRequest, request: Request):
     """
     Downloads the video locally via multi-threaded yt-dlp at full line speed (20-50 MB/s),
     merges video + audio with FFmpeg, and returns a fast browser download URL.
     Falls back to Cobalt Gateway automatically if datacenter IP challenge is met.
     """
+    enforce_rate_limit(request, "prepare", 40, 60)
     raw_url = payload.url.strip()
     if not raw_url:
         raise HTTPException(status_code=400, detail="URL is required.")
 
     yt_id = extract_youtube_id(raw_url)
+    if yt_id and not is_tool_enabled("yt-video-downloader", "social"):
+        raise HTTPException(status_code=403, detail="This downloader is currently paused by administrator.")
+    if "instagram.com" in raw_url.lower() and not is_tool_enabled("insta-reel-downloader", "social"):
+        raise HTTPException(status_code=403, detail="This downloader is currently paused by administrator.")
     target_url = f"https://www.youtube.com/watch?v={yt_id}" if yt_id else raw_url
     is_audio = "audio" in (payload.quality or "").lower() or (payload.format_id and "audio" in str(payload.format_id).lower())
 
@@ -1487,6 +1525,7 @@ def get_cached_file(file: str, title: str = "video"):
 
 @app.get("/api/stream-mux")
 def stream_mux_direct(
+    request: Request,
     video_id: str,
     v_itag: Optional[str] = None,
     a_itag: str = "140",
@@ -1497,6 +1536,9 @@ def stream_mux_direct(
     Streams live FFmpeg-muxed HD Video + Audio (or MP3 Audio) directly to Chrome's
     native Downloads bar as bytes arrive — eliminating full-file webpage buffering.
     """
+    enforce_rate_limit(request, "stream-mux", 40, 60)
+    if not is_tool_enabled("yt-video-downloader", "social"):
+        raise HTTPException(status_code=403, detail="YouTube Downloader is currently paused by administrator.")
     clean_vid = (video_id or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", clean_vid):
         raise HTTPException(status_code=400, detail="Invalid YouTube video_id.")
@@ -1846,12 +1888,17 @@ def fast_download_to_disk(payload: FastDownloadRequest):
         raise HTTPException(status_code=500, detail=f"Fast download failed: {str(e)}")
 
 @app.post("/api/extract", response_model=ExtractResponse)
-def extract_media_url(payload: ExtractRequest):
+def extract_media_url(payload: ExtractRequest, request: Request):
+    enforce_rate_limit(request, "extract", 40, 60)
     url = payload.url.strip()
     if not url:
         raise HTTPException(status_code=400, detail="URL cannot be empty.")
 
     yt_id = extract_youtube_id(url)
+    if yt_id and not is_tool_enabled("yt-video-downloader", "social"):
+        raise HTTPException(status_code=403, detail="YouTube Downloader is temporarily paused by administrator.")
+    if "instagram.com" in url.lower() and not is_tool_enabled("insta-reel-downloader", "social"):
+        raise HTTPException(status_code=403, detail="Instagram Reel Downloader is temporarily paused by administrator.")
     target_url = f"https://www.youtube.com/watch?v={yt_id}" if yt_id else url
 
     logger.info(f"Extracting direct media links for URL: {target_url}")
@@ -2142,8 +2189,9 @@ GEMINI_MODEL_CANDIDATES = [
 
 
 @app.post("/api/gemini")
-def generate_gemini_content(payload: GeminiRequest):
+def generate_gemini_content(payload: GeminiRequest, request: Request):
     """Proxy Gemini API calls securely using server-side GEMINI_API_KEY with model fallback."""
+    enforce_rate_limit(request, "gemini", 40, 60)
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return JSONResponse(
@@ -2201,6 +2249,113 @@ def generate_gemini_content(payload: GeminiRequest):
             continue
 
     return JSONResponse(status_code=500, content={"error": last_err})
+
+
+class AdminLoginRequest(BaseModel):
+    password: str
+
+
+class AdminConfigRequest(BaseModel):
+    config: Dict[str, Any]
+
+
+@app.get("/api/config")
+def get_public_feature_flags(request: Request):
+    enforce_rate_limit(request, "public-config", 120, 60)
+    return {"config": get_feature_flags_config()}
+
+
+@app.get("/api/admin/status")
+def get_admin_status(request: Request):
+    enforce_rate_limit(request, "admin-status", 40, 60)
+    github_sync = bool(os.environ.get("GITHUB_TOKEN", "").strip())
+    token = request.cookies.get("__Host-tj_admin") or request.cookies.get("tj_admin")
+    from admin_security import verify_admin_session_token
+    payload = verify_admin_session_token(token)
+    if not payload:
+        return {
+            "authenticated": False,
+            "admin_configured": is_admin_configured(),
+            "github_sync_configured": github_sync,
+        }
+    return {
+        "authenticated": True,
+        "admin_configured": True,
+        "github_sync_configured": github_sync,
+        "csrf_token": payload.get("csrf"),
+        "config": get_feature_flags_config(),
+    }
+
+
+@app.post("/api/admin/login")
+def admin_login(payload: AdminLoginRequest, request: Request):
+    enforce_rate_limit(request, "admin-login", 5, 300)
+    if not is_admin_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Admin login is disabled until ADMIN_PASSWORD is configured in Render Environment Variables.",
+        )
+
+    if not verify_admin_password(payload.password):
+        raise HTTPException(status_code=401, detail="Invalid administrator password.")
+
+    token, csrf_token = create_admin_session_token(ttl_seconds=7200)
+    https_mode = is_https_request(request)
+    cookie_name = get_cookie_name(request)
+
+    resp = JSONResponse(
+        content={
+            "authenticated": True,
+            "csrf_token": csrf_token,
+            "github_sync_configured": bool(os.environ.get("GITHUB_TOKEN", "").strip()),
+            "config": get_feature_flags_config(),
+        }
+    )
+    resp.set_cookie(
+        key=cookie_name,
+        value=token,
+        max_age=7200,
+        httponly=True,
+        secure=https_mode,
+        samesite="none" if https_mode else "lax",
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/admin/config")
+def admin_update_config(payload: AdminConfigRequest, request: Request):
+    enforce_rate_limit(request, "admin-config", 30, 60)
+    session_payload = get_authenticated_admin(request)
+    verify_admin_csrf(request, session_payload)
+
+    clean_cfg, synced, sync_note = update_feature_flags_config(payload.config)
+    return {
+        "success": True,
+        "config": clean_cfg,
+        "github_synced": synced,
+        "sync_note": sync_note,
+    }
+
+
+@app.post("/api/admin/logout")
+def admin_logout(request: Request):
+    enforce_rate_limit(request, "admin-logout", 30, 60)
+    session_payload = get_authenticated_admin(request)
+    verify_admin_csrf(request, session_payload)
+    revoke_session_jti(session_payload)
+
+    resp = JSONResponse(content={"authenticated": False})
+    https_mode = is_https_request(request)
+    for cname in ("__Host-tj_admin", "tj_admin"):
+        resp.delete_cookie(
+            key=cname,
+            path="/",
+            secure=https_mode,
+            samesite="none" if https_mode else "lax",
+        )
+    return resp
+
 
 if __name__ == "__main__":
     import uvicorn

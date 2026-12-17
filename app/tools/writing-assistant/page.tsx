@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useState } from 'react';
 import {
   PenLine,
@@ -101,6 +103,7 @@ Return only the translated text.`;
   };
 
   return (
+    <ToolGuard toolId="writing-assistant">
     <div className="max-w-5xl mx-auto px-4 py-8">
       <Link
         href="/"
@@ -316,5 +319,6 @@ Return only the translated text.`;
         </div>
       </div>
     </div>
+    </ToolGuard>
   );
 }

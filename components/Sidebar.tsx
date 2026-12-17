@@ -4,6 +4,7 @@ import { useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useTheme } from './ThemeProvider';
+import { useFeatureFlags } from './FeatureFlagsProvider';
 import { toolCategories } from '@/lib/tools';
 import {
   Menu,
@@ -16,12 +17,15 @@ import {
   Film,
   Sparkles,
   Share2,
+  Palette,
   Home,
   ShieldCheck,
+  SlidersHorizontal,
 } from 'lucide-react';
 
 const categoryIcons: Record<string, React.ElementType> = {
   financial: Calculator,
+  design: Palette,
   media: Film,
   ai: Sparkles,
   social: Share2,
@@ -31,12 +35,14 @@ export default function Sidebar() {
   const [isOpen, setIsOpen] = useState(false);
   const [expandedCategories, setExpandedCategories] = useState<string[]>([
     'financial',
+    'design',
     'media',
     'ai',
     'social',
   ]);
   const pathname = usePathname();
   const { isDark, toggle } = useTheme();
+  const { checkToolEnabled } = useFeatureFlags();
 
   const toggleCategory = (slug: string) => {
     setExpandedCategories((prev) =>
@@ -93,6 +99,10 @@ export default function Sidebar() {
 
       <nav className="flex-1 overflow-y-auto px-3 space-y-1 pb-4">
         {toolCategories.map((category) => {
+          const visibleTools = category.tools.filter((tool) =>
+            checkToolEnabled(tool.id, tool.categorySlug)
+          );
+          if (visibleTools.length === 0) return null;
           const CategoryIcon = categoryIcons[category.slug] || Calculator;
           const isExpanded = expandedCategories.includes(category.slug);
 
@@ -118,7 +128,7 @@ export default function Sidebar() {
 
               {isExpanded && (
                 <div className="ml-5 pl-3 border-l border-slate-200 dark:border-slate-800 space-y-0.5 mt-0.5">
-                  {category.tools.map((tool) => {
+                  {visibleTools.map((tool) => {
                     const isActive = pathname === tool.href;
                     return (
                       <Link
@@ -140,10 +150,12 @@ export default function Sidebar() {
                             className={`ml-1 text-[9px] px-1.5 py-0.2 rounded-full font-bold uppercase tracking-wider ${
                               tool.badge === 'AI Powered'
                                 ? 'bg-purple-100 dark:bg-purple-900/40 text-purple-700 dark:text-purple-300'
+                                : tool.badge === 'New'
+                                ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300'
                                 : 'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-400'
                             }`}
                           >
-                            {tool.badge === 'AI Powered' ? 'AI' : 'Soon'}
+                            {tool.badge === 'AI Powered' ? 'AI' : tool.badge === 'New' ? 'New' : 'Soon'}
                           </span>
                         )}
                       </Link>
@@ -173,6 +185,22 @@ export default function Sidebar() {
           </div>
           <span className="text-[10px] text-slate-400 font-normal">Switch</span>
         </button>
+
+        <Link
+          href="/admin"
+          onClick={() => setIsOpen(false)}
+          className={`flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-semibold transition-colors ${
+            pathname === '/admin'
+              ? 'bg-blue-600 text-white'
+              : 'bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            <SlidersHorizontal className="w-4 h-4 text-blue-500" />
+            <span>Admin Panel</span>
+          </div>
+          <span className="text-[10px] opacity-75">Controls</span>
+        </Link>
 
         <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 border border-blue-200/60 dark:border-blue-900/40 text-xs">
           <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 flex-shrink-0" />

@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useState } from 'react';
 import {
   FileOutput,
@@ -26,6 +28,7 @@ export default function PdfConverterPage() {
   };
 
   return (
+    <ToolGuard toolId="pdf-converter">
     <div className="max-w-4xl mx-auto px-4 py-8">
       <Link
         href="/"
@@ -136,5 +139,6 @@ export default function PdfConverterPage() {
         </div>
       </div>
     </div>
+    </ToolGuard>
   );
 }

@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useState, useRef } from 'react';
 import {
   FileStack,
@@ -129,6 +131,7 @@ export default function MergePdfPage() {
   };
 
   return (
+    <ToolGuard toolId="merge-pdf">
     <div className="max-w-4xl mx-auto px-4 py-8">
       <Link
         href="/"
@@ -315,5 +318,6 @@ export default function MergePdfPage() {
         </div>
       )}
     </div>
+    </ToolGuard>
   );
 }

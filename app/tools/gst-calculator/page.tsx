@@ -1,5 +1,7 @@
 'use client';
 
+import ToolGuard from '@/components/ToolGuard';
+
 import { useState, useMemo } from 'react';
 import { Receipt, ArrowLeft, RotateCcw, Copy, Check } from 'lucide-react';
 import Link from 'next/link';
@@ -67,6 +69,7 @@ Final Total: ${formatCurrency(results.totalAmount)}`;
   };
 
   return (
+    <ToolGuard toolId="gst-calculator">
     <div className="max-w-4xl mx-auto px-4 py-8">
       <Link
         href="/"
@@ -268,5 +271,6 @@ Final Total: ${formatCurrency(results.totalAmount)}`;
         </div>
       </div>
     </div>
+    </ToolGuard>
   );
 }
