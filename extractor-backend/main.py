@@ -1029,7 +1029,20 @@ def fetch_invidious_raw(video_id: str) -> Optional[dict]:
     return None
 
 
-def _download_single_stream(url: str, dest_path: str) -> None:
+_PREPARE_JOBS: Dict[str, Dict[str, Any]] = {}
+_PREPARE_JOBS_LOCK = threading.Lock()
+
+
+def _update_job(job_id: Optional[str], **fields: Any) -> None:
+    if not job_id:
+        return
+    with _PREPARE_JOBS_LOCK:
+        job = _PREPARE_JOBS.get(job_id)
+        if job:
+            job.update(fields)
+
+
+def _download_single_stream(url: str, dest_path: str, progress_cb=None) -> None:
     req = urllib.request.Request(
         url,
         headers={
@@ -1039,14 +1052,19 @@ def _download_single_stream(url: str, dest_path: str) -> None:
         },
     )
     with urllib.request.urlopen(req, timeout=60) as resp, open(dest_path, "wb") as out_f:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
         while True:
             chunk = resp.read(256 * 1024)
             if not chunk:
                 break
             out_f.write(chunk)
+            done += len(chunk)
+            if progress_cb:
+                progress_cb(done, total)
 
 
-def _download_range_part(url: str, start: int, end: int, part_path: str) -> None:
+def _download_range_part(url: str, start: int, end: int, part_path: str, on_bytes=None) -> None:
     req = urllib.request.Request(
         url,
         headers={
@@ -1063,24 +1081,36 @@ def _download_range_part(url: str, start: int, end: int, part_path: str) -> None
             if not chunk:
                 break
             out_f.write(chunk)
+            if on_bytes:
+                on_bytes(len(chunk))
 
 
-def download_stream_to_file(url: str, dest_path: str) -> None:
-    """Downloads a media stream using 4 parallel HTTP byte-range threads when supported."""
+def download_stream_to_file(
+    url: str,
+    dest_path: str,
+    progress_cb=None,
+    companion_urls: Optional[List[str]] = None,
+) -> None:
+    """Downloads a media stream using parallel HTTP byte-range threads across mirrors when supported."""
     total_size = 0
     supports_range = False
     try:
-        head_req = urllib.request.Request(
+        probe_req = urllib.request.Request(
             url,
-            method="HEAD",
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+                "Range": "bytes=0-0",
             },
         )
-        with urllib.request.urlopen(head_req, timeout=4) as hresp:
-            total_size = int(hresp.headers.get("Content-Length") or 0)
-            accept_ranges = (hresp.headers.get("Accept-Ranges") or "").lower()
-            supports_range = "bytes" in accept_ranges or total_size > 0
+        with urllib.request.urlopen(probe_req, timeout=6) as presp:
+            cr = presp.headers.get("Content-Range") or ""
+            m = re.search(r"/(\d+)$", cr)
+            if m:
+                total_size = int(m.group(1))
+                supports_range = True
+            else:
+                total_size = int(presp.headers.get("Content-Length") or 0)
+                supports_range = "bytes" in (presp.headers.get("Accept-Ranges") or "").lower()
     except Exception:
         total_size = 0
 
@@ -1092,11 +1122,32 @@ def download_stream_to_file(url: str, dest_path: str) -> None:
             for i in range(num_parts)
         ]
         part_paths = [f"{dest_path}.part{i}" for i in range(num_parts)]
+        url_pool = companion_urls if companion_urls else [url]
+        done_lock = threading.Lock()
+        done_counter = [0]
+
+        def add_bytes(n: int) -> None:
+            if not progress_cb:
+                return
+            with done_lock:
+                done_counter[0] += n
+                progress_cb(done_counter[0], total_size)
+
+        if progress_cb:
+            progress_cb(0, total_size)
+
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=num_parts) as ex:
                 futs = [
-                    ex.submit(_download_range_part, url, s, e, p)
-                    for (s, e), p in zip(ranges, part_paths)
+                    ex.submit(
+                        _download_range_part,
+                        url_pool[idx % len(url_pool)],
+                        s,
+                        e,
+                        p,
+                        add_bytes,
+                    )
+                    for idx, ((s, e), p) in enumerate(zip(ranges, part_paths))
                 ]
                 for f in futs:
                     f.result()
@@ -1119,7 +1170,7 @@ def download_stream_to_file(url: str, dest_path: str) -> None:
                     except Exception:
                         pass
 
-    _download_single_stream(url, dest_path)
+    _download_single_stream(url, dest_path, progress_cb=progress_cb)
 
 
 def download_via_invidious(video_id: str, quality: str, out_base: str, is_audio: bool) -> Optional[dict]:
@@ -1378,33 +1429,50 @@ def _extract_itag(stream_url: Optional[str]) -> Optional[str]:
     return None
 
 
-def _download_with_invidious_proxy_fallback(stream_url: str, dest_path: str, video_id: str) -> None:
-    try:
-        download_stream_to_file(stream_url, dest_path)
-        return
-    except Exception as first_err:
-        itag = _extract_itag(stream_url)
-        if itag and re.fullmatch(r"[\w-]{11}", video_id):
-            issuer = _extract_issuer_host(stream_url)
-            hosts = [
-                *( [issuer] if issuer else [] ),
-                "yt-comp2.chocolatemoo53.com",
-                "yt-comp4.chocolatemoo53.com",
-                "yt-comp3.chocolatemoo53.com",
-                "yt-comp1.chocolatemoo53.com",
-            ]
-            proxy_candidates = [
-                f"https://{h}/companion/latest_version?id={video_id}&itag={itag}&local=true"
-                for h in list(dict.fromkeys(hosts))
-            ]
-            for proxy_url in proxy_candidates:
-                try:
-                    logger.info(f"Direct googlevideo fetch failed ({first_err}); trying companion proxy {proxy_url.split('/')[2]} for itag={itag}")
-                    download_stream_to_file(proxy_url, dest_path)
-                    return
-                except Exception as proxy_err:
-                    logger.warning(f"Companion proxy {proxy_url.split('/')[2]} failed: {proxy_err}")
-        raise
+def _download_with_invidious_proxy_fallback(
+    stream_url: str,
+    dest_path: str,
+    video_id: str,
+    progress_cb=None,
+) -> None:
+    issuer = _extract_issuer_host(stream_url)
+    itag = _extract_itag(stream_url)
+    is_companion_url = "chocolatemoo53.com/companion/" in (stream_url or "")
+
+    # Skip guaranteed 403 direct googlevideo hop when stream URL carries an issuer companion lock
+    if not issuer and not is_companion_url:
+        try:
+            download_stream_to_file(stream_url, dest_path, progress_cb=progress_cb)
+            return
+        except Exception as first_err:
+            logger.info(f"Direct googlevideo fetch failed ({first_err}); falling back to companion mirrors")
+
+    if itag and re.fullmatch(r"[\w-]{11}", video_id):
+        hosts = [
+            *( [issuer] if issuer else [] ),
+            "yt-comp2.chocolatemoo53.com",
+            "yt-comp3.chocolatemoo53.com",
+            "yt-comp1.chocolatemoo53.com",
+            "yt-comp4.chocolatemoo53.com",
+        ]
+        proxy_candidates = [
+            f"https://{h}/companion/latest_version?id={video_id}&itag={itag}&local=true"
+            for h in list(dict.fromkeys(hosts))
+        ]
+        multi_pool = proxy_candidates[:3]
+        for proxy_url in proxy_candidates:
+            try:
+                download_stream_to_file(
+                    proxy_url,
+                    dest_path,
+                    progress_cb=progress_cb,
+                    companion_urls=multi_pool,
+                )
+                return
+            except Exception as proxy_err:
+                logger.warning(f"Companion proxy {proxy_url.split('/')[2]} failed: {proxy_err}")
+
+    download_stream_to_file(stream_url, dest_path, progress_cb=progress_cb)
 
 
 def mux_direct_streams(
@@ -1416,6 +1484,7 @@ def mux_direct_streams(
     is_audio: bool,
     v_itag: Optional[str] = None,
     a_itag: Optional[str] = None,
+    job_id: Optional[str] = None,
 ) -> Optional[dict]:
     """Downloads pre-extracted googlevideo/companion streams and muxes cleanly via FFmpeg."""
     out_base = os.path.join(CACHE_DIR, f"{media_id}_{safe_tag}")
@@ -1441,8 +1510,15 @@ def mux_direct_streams(
                 return None
             final_mp3 = f"{out_base}.mp3"
             if os.path.exists(final_mp3) and os.path.getsize(final_mp3) > 50000:
+                _update_job(job_id, percent=100, stage="ready", detail="Cached audio ready!")
                 return {"file_path": final_mp3, "title": title, "ext": "mp3", "size": os.path.getsize(final_mp3), "from_cache": True}
-            _download_with_invidious_proxy_fallback(audio_stream_url, tmp_audio, media_id)
+
+            def on_aud(done: int, total: int) -> None:
+                pct = min(80, max(10, int((done / total) * 80))) if total > 0 else 40
+                _update_job(job_id, percent=pct, stage="downloading", downloaded_bytes=done, total_bytes=total, detail="Fetching audio stream...")
+
+            _download_with_invidious_proxy_fallback(audio_stream_url, tmp_audio, media_id, progress_cb=on_aud)
+            _update_job(job_id, percent=88, stage="merging", detail="Converting MP3...")
             subprocess.run(
                 ["ffmpeg", "-y", "-i", tmp_audio, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", final_mp3],
                 check=True,
@@ -1455,14 +1531,20 @@ def mux_direct_streams(
             return None
         final_mp4 = f"{out_base}.mp4"
         if os.path.exists(final_mp4) and os.path.getsize(final_mp4) > 50000:
+            _update_job(job_id, percent=100, stage="ready", detail="Cached MP4 ready!")
             return {"file_path": final_mp4, "title": title, "ext": "mp4", "size": os.path.getsize(final_mp4), "from_cache": True}
 
         if is_allowed_googlevideo_url(audio_stream_url) and audio_stream_url != video_stream_url:
+            def on_vid(done: int, total: int) -> None:
+                pct = min(85, max(8, int((done / total) * 82))) if total > 0 else 35
+                _update_job(job_id, percent=pct, stage="downloading", downloaded_bytes=done, total_bytes=total, detail="Downloading HD video + audio streams...")
+
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-                fv = ex.submit(_download_with_invidious_proxy_fallback, video_stream_url, tmp_video, media_id)
-                fa = ex.submit(_download_with_invidious_proxy_fallback, audio_stream_url, tmp_audio, media_id)
+                fv = ex.submit(_download_with_invidious_proxy_fallback, video_stream_url, tmp_video, media_id, on_vid)
+                fa = ex.submit(_download_with_invidious_proxy_fallback, audio_stream_url, tmp_audio, media_id, None)
                 fv.result()
                 fa.result()
+            _update_job(job_id, percent=92, stage="merging", detail="Merging Video + Audio (+faststart MP4)...")
             subprocess.run(
                 ["ffmpeg", "-y", "-i", tmp_video, "-i", tmp_audio, "-c:v", "copy", "-c:a", "copy", "-movflags", "+faststart", final_mp4],
                 check=True,
@@ -1470,7 +1552,10 @@ def mux_direct_streams(
                 stderr=subprocess.PIPE,
             )
         else:
-            _download_with_invidious_proxy_fallback(video_stream_url, final_mp4, media_id)
+            def on_prog(done: int, total: int) -> None:
+                pct = min(90, max(10, int((done / total) * 90))) if total > 0 else 45
+                _update_job(job_id, percent=pct, stage="downloading", downloaded_bytes=done, total_bytes=total, detail="Downloading MP4 stream...")
+            _download_with_invidious_proxy_fallback(video_stream_url, final_mp4, media_id, progress_cb=on_prog)
 
         return {"file_path": final_mp4, "title": title, "ext": "mp4", "size": os.path.getsize(final_mp4), "from_cache": False}
     except Exception as e:
@@ -1509,7 +1594,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.15.0",
+        "version": "2.16.0",
         "cookies_detected": bool(cookie_file),
         "proxy_configured": bool(get_configured_proxy()),
         "warp_proxy_listening": is_warp_proxy_listening(),
@@ -1522,14 +1607,7 @@ def read_root():
         "mode": "Full-Speed Multi-Threaded Extraction with WARP, PO-Token, Direct Mux & Invidious Strategies"
     }
 
-@app.post("/api/prepare-download")
-def prepare_download(payload: PrepareDownloadRequest, request: Request):
-    """
-    Downloads the video locally via multi-threaded yt-dlp at full line speed (20-50 MB/s),
-    merges video + audio with FFmpeg, and returns a fast browser download URL.
-    Falls back to Cobalt Gateway automatically if datacenter IP challenge is met.
-    """
-    enforce_rate_limit(request, "prepare", 40, 60)
+def _execute_prepare_payload(payload: PrepareDownloadRequest, job_id: Optional[str] = None) -> dict:
     raw_url = payload.url.strip()
     if not raw_url:
         raise HTTPException(status_code=400, detail="URL is required.")
@@ -1557,6 +1635,7 @@ def prepare_download(payload: PrepareDownloadRequest, request: Request):
                 is_audio=is_audio,
                 v_itag=payload.v_itag,
                 a_itag=payload.a_itag,
+                job_id=job_id,
             )
 
         if not result:
@@ -1565,6 +1644,7 @@ def prepare_download(payload: PrepareDownloadRequest, request: Request):
                     status_code=502,
                     detail="Direct stream muxing blocked on cloud IP; falling back to direct browser stream.",
                 )
+            _update_job(job_id, percent=25, stage="downloading", detail="Downloading via cloud extractor...")
             result = download_media_with_ytdlp(target_url, payload.quality or "1080p", payload.format_id)
         elapsed = round(time.time() - start_time, 2)
         base_name = os.path.basename(result["file_path"])
@@ -1606,6 +1686,76 @@ def prepare_download(payload: PrepareDownloadRequest, request: Request):
             status_code=500,
             detail=f"Download preparation failed: {str(e)}"
         )
+
+
+@app.post("/api/prepare-start")
+def prepare_download_start(payload: PrepareDownloadRequest, request: Request):
+    """Starts background fast-merge job and returns job_id for instant live MB/% progress updates."""
+    enforce_rate_limit(request, "prepare", 40, 60)
+    raw_url = (payload.url or "").strip()
+    if not raw_url:
+        raise HTTPException(status_code=400, detail="URL is required.")
+
+    yt_id = extract_youtube_id(raw_url)
+    if yt_id and not is_tool_enabled("yt-video-downloader", "social"):
+        raise HTTPException(status_code=403, detail="This downloader is currently paused by administrator.")
+    if "instagram.com" in raw_url.lower() and not is_tool_enabled("insta-reel-downloader", "social"):
+        raise HTTPException(status_code=403, detail="This downloader is currently paused by administrator.")
+
+    job_id = uuid.uuid4().hex
+    now = time.time()
+    with _PREPARE_JOBS_LOCK:
+        stale = [k for k, v in _PREPARE_JOBS.items() if now - float(v.get("ts", 0)) > 1800]
+        for k in stale:
+            _PREPARE_JOBS.pop(k, None)
+        _PREPARE_JOBS[job_id] = {
+            "ts": now,
+            "job_id": job_id,
+            "stage": "downloading",
+            "percent": 5,
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "detail": "Connecting to media mirrors...",
+            "result": None,
+            "error": None,
+        }
+
+    def runner():
+        try:
+            res = _execute_prepare_payload(payload, job_id=job_id)
+            _update_job(
+                job_id,
+                stage="ready",
+                percent=100,
+                detail="Ready! Starting Chrome download...",
+                result=res,
+            )
+        except HTTPException as he:
+            _update_job(job_id, stage="error", detail=str(he.detail), error=str(he.detail))
+        except Exception as exc:
+            _update_job(job_id, stage="error", detail=str(exc), error=str(exc))
+
+    threading.Thread(target=runner, daemon=True).start()
+    return {"job_id": job_id}
+
+
+@app.get("/api/prepare-status/{job_id}")
+def get_prepare_status(job_id: str, request: Request):
+    enforce_rate_limit(request, "prepare-status", 240, 60)
+    if not re.fullmatch(r"[a-f0-9]{32}", (job_id or "").strip()):
+        raise HTTPException(status_code=400, detail="Invalid job_id.")
+    with _PREPARE_JOBS_LOCK:
+        job = _PREPARE_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job expired or not found.")
+        return dict(job)
+
+
+@app.post("/api/prepare-download")
+def prepare_download(payload: PrepareDownloadRequest, request: Request):
+    """Prepares merged MP4/MP3 and returns cached download URL with exact Content-Length."""
+    enforce_rate_limit(request, "prepare", 40, 60)
+    return _execute_prepare_payload(payload)
 
 @app.api_route("/api/get-cached-file", methods=["GET", "HEAD"])
 def get_cached_file(file: str, title: str = "video"):

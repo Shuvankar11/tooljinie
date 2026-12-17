@@ -79,6 +79,10 @@ export default function YtVideoDownloaderPage() {
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [downloadStatusMsg, setDownloadStatusMsg] = useState<string | null>(null);
+  const [prepareProgress, setPrepareProgress] = useState<{
+    percent: number;
+    detail: string;
+  } | null>(null);
   const [cloudAwake, setCloudAwake] = useState<boolean>(false);
 
   const cloudExtractUrl = CLOUD_EXTRACT_URL;
@@ -198,12 +202,100 @@ export default function YtVideoDownloaderPage() {
         return true;
       };
 
-      // Primary Path: Fast parallel cloud merge -> FileResponse with EXACT Content-Length & pause/resume
-      // (fixes Chrome showing "MB/?" and slow single-pipe throttling)
+      // Primary Path: Async fast-merge job with real-time % & MB progress bar -> FileResponse with EXACT Content-Length
+      const reqBody = JSON.stringify({
+        url: url.trim(),
+        quality,
+        format_id: formatId,
+        title: extractedData?.title,
+        video_stream_url: videoStreamUrl || matchedFormat?.proxy_url,
+        audio_stream_url: matchedFormat?.is_progressive
+          ? undefined
+          : audioStreamUrl || rawAudioProxy,
+        v_itag: vItag || undefined,
+        a_itag: aItag,
+      });
+
+      setPrepareProgress({
+        percent: 5,
+        detail: isAudio
+          ? 'Preparing high-quality MP3...'
+          : `Starting fast ${label || quality} merge...`,
+      });
+
+      const finishCachedDownload = (data: {
+        download_url: string;
+        size?: number;
+        filename?: string;
+      }) => {
+        const sizeText = formatBytes(data.size);
+        setPrepareProgress({
+          percent: 100,
+          detail: `Ready (${sizeText || 'MP4'})! Download started in Chrome.`,
+        });
+        setDownloadStatusMsg(
+          `✓ Ready (${sizeText || 'MP4'})! Chrome download started with exact file size.`
+        );
+        const finalHref = data.download_url.startsWith('http')
+          ? data.download_url
+          : `${activeBase}${data.download_url}`;
+        triggerBrowserDownload(
+          finalHref,
+          data.filename || `${extractedData?.title || 'video'}.${isAudio ? 'mp3' : 'mp4'}`
+        );
+        setTimeout(() => {
+          setDownloadStatusMsg(null);
+          setPrepareProgress(null);
+        }, 7000);
+      };
+
+      try {
+        const startRes = await fetchWithTimeout(
+          `${activeBase}/api/prepare-start`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: reqBody,
+          },
+          20000
+        );
+        const startJson = await startRes.json().catch(() => null);
+        if (startRes.ok && startJson?.job_id) {
+          const startedAt = Date.now();
+          while (Date.now() - startedAt < 120000) {
+            await new Promise((r) => setTimeout(r, 550));
+            const stRes = await fetchWithTimeout(
+              `${activeBase}/api/prepare-status/${startJson.job_id}`,
+              {},
+              10000
+            );
+            const st = await stRes.json().catch(() => null);
+            if (!stRes.ok || !st) continue;
+            const mbDone = formatBytes(st.downloaded_bytes);
+            const mbTotal = formatBytes(st.total_bytes);
+            const mbNote = mbDone && mbTotal ? ` (${mbDone} / ${mbTotal})` : '';
+            setPrepareProgress({
+              percent: Math.max(5, Math.min(100, Number(st.percent || 5))),
+              detail: `${st.detail || 'Processing...'}${mbNote}`,
+            });
+            setDownloadStatusMsg(`⚡ ${st.percent || 5}% — ${st.detail || 'Processing...'}${mbNote}`);
+            if (st.stage === 'ready' && st.result?.download_url) {
+              finishCachedDownload(st.result);
+              return;
+            }
+            if (st.stage === 'error') {
+              throw new Error(st.error || 'Preparation failed');
+            }
+          }
+        }
+      } catch (asyncErr) {
+        console.warn('Async prepare-start fallback to blocking prepare-download:', asyncErr);
+      }
+
       setDownloadStatusMsg(
         isAudio
-          ? '⚡ Preparing high-quality MP3 with exact file size (2–6s)...'
-          : `⚡ Fast-merging ${label || quality} with audio for exact file size & speed (3–10s)...`
+          ? '⚡ Preparing high-quality MP3 with exact file size...'
+          : `⚡ Fast-merging ${label || quality} with audio for exact file size...`
       );
       try {
         const res = await fetchWithTimeout(
@@ -211,41 +303,20 @@ export default function YtVideoDownloaderPage() {
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              url: url.trim(),
-              quality,
-              format_id: formatId,
-              title: extractedData?.title,
-              video_stream_url: videoStreamUrl || matchedFormat?.proxy_url,
-              audio_stream_url: matchedFormat?.is_progressive
-                ? undefined
-                : audioStreamUrl || rawAudioProxy,
-              v_itag: vItag || undefined,
-              a_itag: aItag,
-            }),
+            body: reqBody,
           },
           120000
         );
 
         const data = await res.json().catch(() => null);
         if (res.ok && data?.download_url) {
-          const sizeText = formatBytes(data.size);
-          setDownloadStatusMsg(
-            `✓ Ready (${sizeText || 'MP4'})! Chrome download started with exact file size.`
-          );
-          const finalHref = data.download_url.startsWith('http')
-            ? data.download_url
-            : `${activeBase}${data.download_url}`;
-          triggerBrowserDownload(
-            finalHref,
-            data.filename || `${extractedData?.title || 'video'}.${isAudio ? 'mp3' : 'mp4'}`
-          );
-          setTimeout(() => setDownloadStatusMsg(null), 7000);
+          finishCachedDownload(data);
           return;
         }
       } catch (prepareErr) {
         console.warn('Cloud prepare-download failed, trying browser mux fallback:', prepareErr);
       }
+      setPrepareProgress(null);
 
       // Fallback 1: In-browser FFmpeg muxing (exact Blob size, zero cloud dependency)
       if (engineMode !== 'local-python' && matchedFormat?.proxy_url) {
@@ -303,6 +374,7 @@ export default function YtVideoDownloaderPage() {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Download failed.';
       setDownloadStatusMsg(null);
+      setPrepareProgress(null);
       setErrorMessage(msg);
     } finally {
       setTimeout(() => setDownloadingKey(null), 800);
@@ -644,11 +716,30 @@ export default function YtVideoDownloaderPage() {
             </div>
           </div>
 
-          {/* Download Speed & Status Notice */}
-          {downloadStatusMsg && (
-            <div className="p-4 rounded-2xl bg-gradient-to-r from-emerald-500/10 via-teal-500/10 to-blue-500/10 border border-emerald-500/30 flex items-center gap-3 text-sm font-semibold text-emerald-800 dark:text-emerald-200 animate-in fade-in duration-200">
-              <Zap className="w-5 h-5 text-emerald-600 flex-shrink-0" />
-              <span>{downloadStatusMsg}</span>
+          {/* Live Percentage Progress Bar & Status Notice */}
+          {(prepareProgress || downloadStatusMsg) && (
+            <div className="p-4 rounded-2xl bg-gradient-to-r from-emerald-500/10 via-teal-500/10 to-blue-500/10 border border-emerald-500/30 space-y-2.5 animate-in fade-in duration-200">
+              <div className="flex items-center justify-between gap-3 text-sm font-semibold text-emerald-800 dark:text-emerald-200">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Zap className="w-5 h-5 text-emerald-600 flex-shrink-0" />
+                  <span className="truncate">
+                    {prepareProgress?.detail || downloadStatusMsg}
+                  </span>
+                </div>
+                {prepareProgress && (
+                  <span className="text-xs font-extrabold px-2 py-0.5 rounded-lg bg-emerald-600 text-white flex-shrink-0">
+                    {prepareProgress.percent}%
+                  </span>
+                )}
+              </div>
+              {prepareProgress && (
+                <div className="w-full h-2 rounded-full bg-emerald-200/70 dark:bg-emerald-950 overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-600 transition-all duration-300 rounded-full"
+                    style={{ width: `${prepareProgress.percent}%` }}
+                  />
+                </div>
+              )}
             </div>
           )}
 
