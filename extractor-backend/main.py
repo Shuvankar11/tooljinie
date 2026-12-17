@@ -161,6 +161,8 @@ class PrepareDownloadRequest(BaseModel):
     title: Optional[str] = None
     video_stream_url: Optional[str] = None
     audio_stream_url: Optional[str] = None
+    v_itag: Optional[str] = None
+    a_itag: Optional[str] = None
 
 class GeminiRequest(BaseModel):
     prompt: str
@@ -1027,7 +1029,7 @@ def fetch_invidious_raw(video_id: str) -> Optional[dict]:
     return None
 
 
-def download_stream_to_file(url: str, dest_path: str) -> None:
+def _download_single_stream(url: str, dest_path: str) -> None:
     req = urllib.request.Request(
         url,
         headers={
@@ -1042,6 +1044,82 @@ def download_stream_to_file(url: str, dest_path: str) -> None:
             if not chunk:
                 break
             out_f.write(chunk)
+
+
+def _download_range_part(url: str, start: int, end: int, part_path: str) -> None:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+            "Accept": "*/*",
+            "Range": f"bytes={start}-{end}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=45) as resp, open(part_path, "wb") as out_f:
+        if resp.status not in (200, 206):
+            raise RuntimeError(f"Unexpected range HTTP {resp.status}")
+        while True:
+            chunk = resp.read(128 * 1024)
+            if not chunk:
+                break
+            out_f.write(chunk)
+
+
+def download_stream_to_file(url: str, dest_path: str) -> None:
+    """Downloads a media stream using 4 parallel HTTP byte-range threads when supported."""
+    total_size = 0
+    supports_range = False
+    try:
+        head_req = urllib.request.Request(
+            url,
+            method="HEAD",
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+            },
+        )
+        with urllib.request.urlopen(head_req, timeout=4) as hresp:
+            total_size = int(hresp.headers.get("Content-Length") or 0)
+            accept_ranges = (hresp.headers.get("Accept-Ranges") or "").lower()
+            supports_range = "bytes" in accept_ranges or total_size > 0
+    except Exception:
+        total_size = 0
+
+    if total_size >= 2_500_000 and supports_range:
+        num_parts = 4
+        part_size = total_size // num_parts
+        ranges = [
+            (i * part_size, (total_size - 1) if i == num_parts - 1 else ((i + 1) * part_size - 1))
+            for i in range(num_parts)
+        ]
+        part_paths = [f"{dest_path}.part{i}" for i in range(num_parts)]
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=num_parts) as ex:
+                futs = [
+                    ex.submit(_download_range_part, url, s, e, p)
+                    for (s, e), p in zip(ranges, part_paths)
+                ]
+                for f in futs:
+                    f.result()
+            with open(dest_path, "wb") as out_f:
+                for p in part_paths:
+                    with open(p, "rb") as pf:
+                        while True:
+                            buf = pf.read(256 * 1024)
+                            if not buf:
+                                break
+                            out_f.write(buf)
+            return
+        except Exception as range_err:
+            logger.debug(f"Parallel range fetch fallback to single stream: {range_err}")
+        finally:
+            for p in part_paths:
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+
+    _download_single_stream(url, dest_path)
 
 
 def download_via_invidious(video_id: str, quality: str, out_base: str, is_audio: bool) -> Optional[dict]:
@@ -1273,7 +1351,16 @@ def is_allowed_googlevideo_url(raw_url: Optional[str]) -> bool:
     try:
         parsed = urllib.parse.urlparse(raw_url.strip())
         host = (parsed.hostname or "").lower()
-        return parsed.scheme == "https" and (host == "googlevideo.com" or host.endswith(".googlevideo.com"))
+        return parsed.scheme == "https" and (
+            host == "googlevideo.com"
+            or host.endswith(".googlevideo.com")
+            or host in (
+                "yt-comp1.chocolatemoo53.com",
+                "yt-comp2.chocolatemoo53.com",
+                "yt-comp3.chocolatemoo53.com",
+                "yt-comp4.chocolatemoo53.com",
+            )
+        )
     except Exception:
         return False
 
@@ -1327,11 +1414,27 @@ def mux_direct_streams(
     video_stream_url: Optional[str],
     audio_stream_url: Optional[str],
     is_audio: bool,
+    v_itag: Optional[str] = None,
+    a_itag: Optional[str] = None,
 ) -> Optional[dict]:
-    """Downloads pre-extracted googlevideo streams and muxes/transcodes cleanly via FFmpeg."""
+    """Downloads pre-extracted googlevideo/companion streams and muxes cleanly via FFmpeg."""
     out_base = os.path.join(CACHE_DIR, f"{media_id}_{safe_tag}")
     tmp_video = f"{out_base}_dv.tmp"
     tmp_audio = f"{out_base}_da.tmp"
+    if (
+        not is_allowed_googlevideo_url(video_stream_url)
+        and re.fullmatch(r"[\w-]{11}", media_id)
+        and v_itag
+        and re.fullmatch(r"\d{1,4}", str(v_itag).strip())
+    ):
+        video_stream_url = f"https://yt-comp2.chocolatemoo53.com/companion/latest_version?id={media_id}&itag={str(v_itag).strip()}&local=true"
+    if (
+        not is_allowed_googlevideo_url(audio_stream_url)
+        and re.fullmatch(r"[\w-]{11}", media_id)
+        and a_itag
+        and re.fullmatch(r"\d{1,4}", str(a_itag).strip())
+    ):
+        audio_stream_url = f"https://yt-comp2.chocolatemoo53.com/companion/latest_version?id={media_id}&itag={str(a_itag).strip()}&local=true"
     try:
         if is_audio:
             if not is_allowed_googlevideo_url(audio_stream_url):
@@ -1406,7 +1509,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.14.0",
+        "version": "2.15.0",
         "cookies_detected": bool(cookie_file),
         "proxy_configured": bool(get_configured_proxy()),
         "warp_proxy_listening": is_warp_proxy_listening(),
@@ -1442,7 +1545,7 @@ def prepare_download(payload: PrepareDownloadRequest, request: Request):
     start_time = time.time()
     try:
         result = None
-        if payload.video_stream_url or payload.audio_stream_url:
+        if payload.video_stream_url or payload.audio_stream_url or payload.v_itag or payload.a_itag:
             media_id = yt_id or re.sub(r'[^a-zA-Z0-9]', '', raw_url)[:20]
             q_slug = re.sub(r'[^a-zA-Z0-9]', '', (payload.quality or "1080p").lower())[:12] or "best"
             result = mux_direct_streams(
@@ -1452,10 +1555,12 @@ def prepare_download(payload: PrepareDownloadRequest, request: Request):
                 video_stream_url=payload.video_stream_url,
                 audio_stream_url=payload.audio_stream_url,
                 is_audio=is_audio,
+                v_itag=payload.v_itag,
+                a_itag=payload.a_itag,
             )
 
         if not result:
-            if payload.video_stream_url or payload.audio_stream_url:
+            if (payload.video_stream_url or payload.audio_stream_url) and not (payload.v_itag or payload.a_itag):
                 raise HTTPException(
                     status_code=502,
                     detail="Direct stream muxing blocked on cloud IP; falling back to direct browser stream.",
@@ -1502,9 +1607,9 @@ def prepare_download(payload: PrepareDownloadRequest, request: Request):
             detail=f"Download preparation failed: {str(e)}"
         )
 
-@app.get("/api/get-cached-file")
+@app.api_route("/api/get-cached-file", methods=["GET", "HEAD"])
 def get_cached_file(file: str, title: str = "video"):
-    """Serves the prepared cached file directly to the browser at Gigabit transfer speed (>100 MB/s)."""
+    """Serves the prepared cached file with exact Content-Length & Accept-Ranges resume support."""
     clean_file = os.path.basename(file)
     fpath = os.path.join(CACHE_DIR, clean_file)
     if not os.path.exists(fpath):
@@ -1704,57 +1809,53 @@ def stream_cached_media_mux(token: str):
     if not video_url:
         raise HTTPException(status_code=404, detail="Missing video stream.")
 
-    # Try stream-copy first; fall back to AAC encode if audio codec isn't MP4-native
-    codec_attempts = (
-        ["-c:v", "copy", "-c:a", "copy"],
-        ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"],
-    )
-    proc = None
-    first_chunk = b""
-    for codec_args in codec_attempts:
-        cmd = [
-            "ffmpeg", "-loglevel", "error",
-            "-user_agent", ua, "-i", video_url,
-            *(["-user_agent", ua, "-i", audio_url] if audio_url else []),
-            *codec_args,
-            "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1",
-        ]
-        cand = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        chunk = cand.stdout.read(32768) if cand.stdout else b""
-        if chunk:
-            proc = cand
-            first_chunk = chunk
-            break
-        try:
-            cand.kill()
-            cand.wait(timeout=2)
-        except Exception:
-            pass
+    cached_ig = os.path.join(CACHE_DIR, f"ig_{token}.mp4")
+    if os.path.exists(cached_ig) and os.path.getsize(cached_ig) > 20000:
+        return FileResponse(path=cached_ig, filename=f"{safe_title}.mp4", media_type="video/mp4")
 
-    if not proc or not first_chunk:
-        raise HTTPException(status_code=502, detail="Could not mux Instagram Reel video + audio.")
+    tmp_v = os.path.join(CACHE_DIR, f"ig_{token}_v.tmp")
+    tmp_a = os.path.join(CACHE_DIR, f"ig_{token}_a.tmp")
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            fv = ex.submit(download_stream_to_file, video_url, tmp_v)
+            fa = ex.submit(download_stream_to_file, audio_url, tmp_a) if audio_url else None
+            fv.result()
+            if fa:
+                fa.result()
 
-    def iter_muxed():
-        try:
-            yield first_chunk
-            while True:
-                data = proc.stdout.read(65536)
-                if not data:
-                    break
-                yield data
-        finally:
+        codec_attempts = (
+            ["-c:v", "copy", "-c:a", "copy"],
+            ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"],
+        )
+        mux_ok = False
+        for codec_args in codec_attempts:
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-i", tmp_v,
+                *(["-i", tmp_a] if audio_url else []),
+                *codec_args,
+                "-movflags", "+faststart",
+                cached_ig,
+            ]
             try:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait(timeout=2)
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                if os.path.exists(cached_ig) and os.path.getsize(cached_ig) > 10000:
+                    mux_ok = True
+                    break
             except Exception:
-                pass
+                continue
 
-    return StreamingResponse(
-        iter_muxed(),
-        media_type="video/mp4",
-        headers={"Content-Disposition": cd_header, "Cache-Control": "no-store"},
-    )
+        if not mux_ok:
+            raise HTTPException(status_code=502, detail="Could not mux Instagram Reel video + audio.")
+
+        return FileResponse(path=cached_ig, filename=f"{safe_title}.mp4", media_type="video/mp4")
+    finally:
+        for p in (tmp_v, tmp_a):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
 
 @app.get("/api/download")
 def download_media_stream(

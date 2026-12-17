@@ -85,12 +85,17 @@ export default function YtVideoDownloaderPage() {
   const cloudApiBase = CLOUD_API_BASE;
 
   useEffect(() => {
-    // Wake up Render free-tier backend as soon as user opens the tool page
-    fetch(`${cloudApiBase}/`)
-      .then((res) => {
-        if (res.ok) setCloudAwake(true);
-      })
-      .catch(() => {});
+    // Wake up Render free-tier backend immediately & keep warm while tool is open
+    const pingCloud = () => {
+      fetch(`${cloudApiBase}/`)
+        .then((res) => {
+          if (res.ok) setCloudAwake(true);
+        })
+        .catch(() => {});
+    };
+    pingCloud();
+    const keepWarmTimer = setInterval(pingCloud, 240000);
+    return () => clearInterval(keepWarmTimer);
   }, [cloudApiBase]);
 
   const fetchWithTimeout = async (
@@ -167,68 +172,82 @@ export default function YtVideoDownloaderPage() {
         extractedData?.audio_url ||
         extractedData?.formats.find((f) => !f.has_video && f.has_audio)?.url;
 
-      // Fast Server Live Stream-Mux: immediately starts Chrome's native Downloads bar
-      // (zero 1%..100% webpage waiting) whenever Render backend is reachable.
       const extractItagFromUrl = (raw?: string): string | null =>
         raw?.match(/[?&]itag=(\d{1,4})/)?.[1] ?? null;
 
-      if (engineMode !== 'local-python' && extractedData?.videoId && matchedFormat?.proxy_url) {
-        const vItag = extractItagFromUrl(matchedFormat.proxy_url);
-        const rawAudioUrl = isAudio
-          ? matchedFormat.proxy_url
-          : matchedFormat.ext === 'webm' && extractedData.audio_webm_proxy_url
-          ? extractedData.audio_webm_proxy_url
-          : extractedData.audio_proxy_url ||
-            extractedData.formats.find((f) => !f.has_video && f.has_audio)?.proxy_url;
-        const aItag = extractItagFromUrl(rawAudioUrl) || '140';
-        const streamMode = isAudio
-          ? 'mp3'
-          : matchedFormat.ext === 'webm'
-          ? extractedData.audio_webm_proxy_url
-            ? 'webm'
-            : 'mkv'
-          : 'mp4';
+      const vItag = !isAudio
+        ? extractItagFromUrl(matchedFormat?.proxy_url || matchedFormat?.url)
+        : null;
+      const rawAudioProxy = isAudio
+        ? matchedFormat?.proxy_url
+        : matchedFormat?.ext === 'webm' && extractedData?.audio_webm_proxy_url
+        ? extractedData.audio_webm_proxy_url
+        : extractedData?.audio_proxy_url ||
+          extractedData?.formats.find((f) => !f.has_video && f.has_audio)?.proxy_url;
+      const aItag = extractItagFromUrl(rawAudioProxy || audioStreamUrl) || '140';
 
-        if (isAudio || vItag) {
-          let serverReady = cloudAwake;
-          if (!serverReady) {
-            setDownloadStatusMsg('⚡ Connecting to fast stream server...');
-            try {
-              const wakeRes = await fetchWithTimeout(`${cloudApiBase}/`, {}, 55000);
-              if (wakeRes.ok) {
-                serverReady = true;
-                setCloudAwake(true);
-              }
-            } catch {
-              serverReady = false;
-            }
-          }
+      const openDirectStreamFallback = (): boolean => {
+        const directUrl =
+          matchedFormat?.is_progressive || isAudio
+            ? matchedFormat?.url
+            : extractedData?.formats.find((f) => f.is_progressive)?.url;
+        if (!directUrl) return false;
+        setDownloadStatusMsg('✓ Direct stream link opened! Use ⋮ → Download in the player if needed.');
+        window.open(directUrl, '_blank', 'noopener,noreferrer');
+        setTimeout(() => setDownloadStatusMsg(null), 7000);
+        return true;
+      };
 
-          if (serverReady) {
-            const params = new URLSearchParams({
-              video_id: extractedData.videoId,
+      // Primary Path: Fast parallel cloud merge -> FileResponse with EXACT Content-Length & pause/resume
+      // (fixes Chrome showing "MB/?" and slow single-pipe throttling)
+      setDownloadStatusMsg(
+        isAudio
+          ? '⚡ Preparing high-quality MP3 with exact file size (2–6s)...'
+          : `⚡ Fast-merging ${label || quality} with audio for exact file size & speed (3–10s)...`
+      );
+      try {
+        const res = await fetchWithTimeout(
+          `${activeBase}/api/prepare-download`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: url.trim(),
+              quality,
+              format_id: formatId,
+              title: extractedData?.title,
+              video_stream_url: videoStreamUrl || matchedFormat?.proxy_url,
+              audio_stream_url: matchedFormat?.is_progressive
+                ? undefined
+                : audioStreamUrl || rawAudioProxy,
+              v_itag: vItag || undefined,
               a_itag: aItag,
-              mode: streamMode,
-              title: extractedData.title || 'video',
-            });
-            if (!isAudio && vItag) {
-              params.set('v_itag', vItag);
-            }
-            const streamMuxUrl = `${cloudApiBase}/api/stream-mux?${params.toString()}`;
-            setDownloadStatusMsg(
-              '✓ Download started in Chrome Downloads bar! (No webpage waiting needed)'
-            );
-            triggerBrowserDownload(
-              streamMuxUrl,
-              `${(extractedData.title || 'video').slice(0, 60)}.${streamMode}`
-            );
-            setTimeout(() => setDownloadStatusMsg(null), 8000);
-            return;
-          }
+            }),
+          },
+          120000
+        );
+
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.download_url) {
+          const sizeText = formatBytes(data.size);
+          setDownloadStatusMsg(
+            `✓ Ready (${sizeText || 'MP4'})! Chrome download started with exact file size.`
+          );
+          const finalHref = data.download_url.startsWith('http')
+            ? data.download_url
+            : `${activeBase}${data.download_url}`;
+          triggerBrowserDownload(
+            finalHref,
+            data.filename || `${extractedData?.title || 'video'}.${isAudio ? 'mp3' : 'mp4'}`
+          );
+          setTimeout(() => setDownloadStatusMsg(null), 7000);
+          return;
         }
+      } catch (prepareErr) {
+        console.warn('Cloud prepare-download failed, trying browser mux fallback:', prepareErr);
       }
 
-      // Browser-side CORS companion muxing fallback if cloud server is unreachable
+      // Fallback 1: In-browser FFmpeg muxing (exact Blob size, zero cloud dependency)
       if (engineMode !== 'local-python' && matchedFormat?.proxy_url) {
         try {
           const muxed = isAudio
@@ -258,59 +277,29 @@ export default function YtVideoDownloaderPage() {
           setTimeout(() => setDownloadStatusMsg(null), 7000);
           return;
         } catch (browserMuxErr) {
-          console.warn('In-browser muxing failed, falling back to cloud extractor:', browserMuxErr);
+          console.warn('In-browser muxing failed, falling back to stream-mux:', browserMuxErr);
         }
       }
 
-      const openDirectStreamFallback = (): boolean => {
-        // Never silently open a video-only stream without audio when user requested Video + Song
-        const directUrl =
-          matchedFormat?.is_progressive || isAudio
-            ? matchedFormat?.url
-            : extractedData?.formats.find((f) => f.is_progressive)?.url;
-        if (!directUrl) return false;
-        setDownloadStatusMsg('✓ Direct stream link opened! Use ⋮ → Download in the player if needed.');
-        window.open(directUrl, '_blank', 'noopener,noreferrer');
-        setTimeout(() => setDownloadStatusMsg(null), 7000);
-        return true;
-      };
-
-      try {
-        const res = await fetchWithTimeout(
-          `${activeBase}/api/prepare-download`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              url: url.trim(),
-              quality,
-              format_id: formatId,
-              title: extractedData?.title,
-              video_stream_url: videoStreamUrl,
-              audio_stream_url: matchedFormat?.is_progressive ? undefined : audioStreamUrl,
-            }),
-          },
-          120000
-        );
-
-        const data = await res.json().catch(() => null);
-        if (!res.ok || !data?.download_url) {
-          if (openDirectStreamFallback()) return;
-          throw new Error(
-            data?.detail || 'Cloud extractor could not download this video right now.'
-          );
-        }
-
-        setDownloadStatusMsg(`✓ Ready in ${data.duration}s! Browser download started.`);
-        const finalHref = data.download_url.startsWith('http')
-          ? data.download_url
-          : `${activeBase}${data.download_url}`;
-        triggerBrowserDownload(finalHref, data.filename || `${extractedData?.title || 'video'}.mp4`);
-        setTimeout(() => setDownloadStatusMsg(null), 7000);
-      } catch (cloudErr: unknown) {
-        if (openDirectStreamFallback()) return;
-        throw cloudErr;
+      // Fallback 2: Live stream-mux or direct progressive link
+      if (engineMode !== 'local-python' && extractedData?.videoId && matchedFormat?.proxy_url && (isAudio || vItag)) {
+        const streamMode = isAudio ? 'mp3' : 'mp4';
+        const params = new URLSearchParams({
+          video_id: extractedData.videoId,
+          a_itag: aItag,
+          mode: streamMode,
+          title: extractedData.title || 'video',
+        });
+        if (!isAudio && vItag) params.set('v_itag', vItag);
+        const streamMuxUrl = `${cloudApiBase}/api/stream-mux?${params.toString()}`;
+        setDownloadStatusMsg('✓ Fallback stream download started in Chrome.');
+        triggerBrowserDownload(streamMuxUrl, `${(extractedData.title || 'video').slice(0, 60)}.${streamMode}`);
+        setTimeout(() => setDownloadStatusMsg(null), 8000);
+        return;
       }
+
+      if (openDirectStreamFallback()) return;
+      throw new Error('Could not prepare download right now. Please try again in a moment.');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Download failed.';
       setDownloadStatusMsg(null);
