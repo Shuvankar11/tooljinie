@@ -317,10 +317,20 @@ def fetch_cobalt_stream(target_url: str, is_audio: bool = False) -> Optional[str
 def build_ytdlp_strategies() -> List[dict]:
     """
     Returns ordered yt-dlp option overrides so stale cookies never block cookie-less
-    PO-token / mobile InnerTube extraction, while keeping authenticated cookies as fallback.
+    PO-token / embedded / mobile InnerTube extraction, while keeping authenticated cookies as fallback.
     """
     strategies: List[dict] = [
-        # 1. Fresh cookie-less extraction with Node JS runtime + bgutil PO Token HTTP provider (auto on :4416)
+        # 1. Embedded players (frequently succeed on Topic/Music tracks with PO-token)
+        {
+            'label': 'pot-embedded',
+            'js_runtimes': {'node': {}},
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['tv_embedded', 'web_embedded'],
+                }
+            },
+        },
+        # 2. Fresh cookie-less extraction with Node JS runtime + bgutil PO Token HTTP provider (auto on :4416)
         {
             'label': 'pot-mweb-tv',
             'js_runtimes': {'node': {}},
@@ -330,12 +340,12 @@ def build_ytdlp_strategies() -> List[dict]:
                 }
             },
         },
-        # 2. Mobile InnerTube clients (Android / iOS) without cookies
+        # 3. Mobile InnerTube clients (Android / iOS / VR) without cookies
         {
             'label': 'android-ios-innertube',
             'extractor_args': {
                 'youtube': {
-                    'player_client': ['android', 'ios', 'android_vr'],
+                    'player_client': ['android_vr', 'android', 'ios'],
                 }
             },
         },
@@ -356,13 +366,27 @@ def build_ytdlp_strategies() -> List[dict]:
 
     return strategies
 
+
+def get_configured_proxy() -> Optional[str]:
+    proxy = (
+        os.environ.get("YOUTUBE_PROXY")
+        or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("HTTP_PROXY")
+        or ""
+    ).strip()
+    return proxy or None
+
+
 def run_ytdlp_with_strategies(target_url: str, base_opts: dict, download: bool = False) -> tuple:
     """Executes yt-dlp across extraction strategies until one succeeds cleanly."""
     last_error: Optional[Exception] = None
     is_youtube = bool(extract_youtube_id(target_url)) or "youtube.com" in target_url or "youtu.be" in target_url
+    proxy_url = get_configured_proxy()
 
     if not is_youtube:
         opts = dict(base_opts)
+        if proxy_url:
+            opts['proxy'] = proxy_url
         cookie_file = find_cookie_file()
         if cookie_file:
             opts['cookiefile'] = cookie_file
@@ -372,6 +396,8 @@ def run_ytdlp_with_strategies(target_url: str, base_opts: dict, download: bool =
 
     for strategy in build_ytdlp_strategies():
         opts = dict(base_opts)
+        if proxy_url:
+            opts['proxy'] = proxy_url
         for key in ('cookiefile', 'js_runtimes', 'extractor_args'):
             if key in strategy:
                 opts[key] = strategy[key]
@@ -391,8 +417,38 @@ def run_ytdlp_with_strategies(target_url: str, base_opts: dict, download: bool =
     raise yt_dlp.utils.DownloadError("All YouTube extraction strategies failed.")
 
 def fallback_youtube_innertube(video_id: str) -> Optional[ExtractResponse]:
-    """Direct InnerTube fallback using ANDROID and IOS player endpoints."""
+    """Direct InnerTube fallback using embedded, Android, and iOS player endpoints."""
     clients = [
+        (
+            "TV_EMBEDDED",
+            "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+            {
+                "client": {
+                    "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                    "clientVersion": "2.0",
+                    "hl": "en",
+                    "gl": "US",
+                },
+                "thirdParty": {
+                    "embedUrl": "https://www.youtube.com/",
+                },
+            },
+        ),
+        (
+            "WEB_EMBEDDED",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+            {
+                "client": {
+                    "clientName": "WEB_EMBEDDED_PLAYER",
+                    "clientVersion": "1.20250101.00.00",
+                    "hl": "en",
+                    "gl": "US",
+                },
+                "thirdParty": {
+                    "embedUrl": "https://www.youtube.com/",
+                },
+            },
+        ),
         (
             "ANDROID",
             "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
@@ -426,6 +482,13 @@ def fallback_youtube_innertube(video_id: str) -> Optional[ExtractResponse]:
         ),
     ]
 
+    proxy_url = get_configured_proxy()
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+        if proxy_url
+        else urllib.request.build_opener()
+    )
+
     for cname, ua, ctx in clients:
         try:
             payload = json.dumps({
@@ -439,7 +502,7 @@ def fallback_youtube_innertube(video_id: str) -> Optional[ExtractResponse]:
                 data=payload,
                 headers={"Content-Type": "application/json", "User-Agent": ua},
             )
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with opener.open(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             if (data.get("playabilityStatus") or {}).get("status") != "OK":
                 continue
@@ -1168,8 +1231,9 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.11.0",
+        "version": "2.12.0",
         "cookies_detected": bool(cookie_file),
+        "proxy_configured": bool(get_configured_proxy()),
         "pot_provider_active": is_pot_server_listening(),
         "pot_script_present": os.path.exists("/opt/bgutil/build/main.js"),
         "pot_log_tail": bgutil_log,

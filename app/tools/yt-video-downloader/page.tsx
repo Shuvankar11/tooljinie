@@ -449,8 +449,13 @@ export default function YtVideoDownloaderPage() {
         clearTimeout(coldStartHintTimer);
       }
 
+      const friendlyError =
+        cloudErrorDetail && /sign in to confirm you.?re not a bot|cookies/i.test(cloudErrorDetail)
+          ? 'YouTube temporarily blocked this cloud server IP for this music/restricted track. Try updating YOUTUBE_COOKIES or setting YOUTUBE_PROXY on the Render backend, or use a standard public video URL.'
+          : cloudErrorDetail;
+
       throw new Error(
-        cloudErrorDetail ||
+        friendlyError ||
           'Could not extract streams for this video. Please verify the link is public and try again.'
       );
     } catch (err: unknown) {
