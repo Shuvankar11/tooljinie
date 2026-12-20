@@ -1042,7 +1042,20 @@ def _update_job(job_id: Optional[str], **fields: Any) -> None:
             job.update(fields)
 
 
-def _download_single_stream(url: str, dest_path: str, progress_cb=None) -> None:
+def _build_urllib_opener(proxy_url: Optional[str] = None):
+    if proxy_url:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        )
+    return urllib.request.build_opener()
+
+
+def _download_single_stream(
+    url: str,
+    dest_path: str,
+    progress_cb=None,
+    proxy_url: Optional[str] = None,
+) -> None:
     req = urllib.request.Request(
         url,
         headers={
@@ -1051,7 +1064,8 @@ def _download_single_stream(url: str, dest_path: str, progress_cb=None) -> None:
             "Accept-Language": "en-US,en;q=0.9",
         },
     )
-    with urllib.request.urlopen(req, timeout=60) as resp, open(dest_path, "wb") as out_f:
+    opener = _build_urllib_opener(proxy_url)
+    with opener.open(req, timeout=60) as resp, open(dest_path, "wb") as out_f:
         total = int(resp.headers.get("Content-Length") or 0)
         done = 0
         while True:
@@ -1064,7 +1078,14 @@ def _download_single_stream(url: str, dest_path: str, progress_cb=None) -> None:
                 progress_cb(done, total)
 
 
-def _download_range_part(url: str, start: int, end: int, part_path: str, on_bytes=None) -> None:
+def _download_range_part(
+    url: str,
+    start: int,
+    end: int,
+    part_path: str,
+    on_bytes=None,
+    proxy_url: Optional[str] = None,
+) -> None:
     req = urllib.request.Request(
         url,
         headers={
@@ -1073,7 +1094,8 @@ def _download_range_part(url: str, start: int, end: int, part_path: str, on_byte
             "Range": f"bytes={start}-{end}",
         },
     )
-    with urllib.request.urlopen(req, timeout=22) as resp, open(part_path, "wb") as out_f:
+    opener = _build_urllib_opener(proxy_url)
+    with opener.open(req, timeout=22) as resp, open(part_path, "wb") as out_f:
         if resp.status not in (200, 206):
             raise RuntimeError(f"Unexpected range HTTP {resp.status}")
         expected_len = end - start + 1
@@ -1090,7 +1112,12 @@ def _download_range_part(url: str, start: int, end: int, part_path: str, on_byte
             raise RuntimeError(f"Truncated range part ({written}/{expected_len})")
 
 
-def _probe_mirror_range(url: str, timeout_sec: float = 4.5) -> Tuple[Optional[str], int, bool, float]:
+def _probe_mirror_range(
+    url: str,
+    timeout_sec: float = 4.5,
+    proxy_url: Optional[str] = None,
+    errors_out: Optional[List[str]] = None,
+) -> Tuple[Optional[str], int, bool, float]:
     t0 = time.time()
     try:
         req = urllib.request.Request(
@@ -1100,8 +1127,11 @@ def _probe_mirror_range(url: str, timeout_sec: float = 4.5) -> Tuple[Optional[st
                 "Range": "bytes=0-0",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        opener = _build_urllib_opener(proxy_url)
+        with opener.open(req, timeout=timeout_sec) as resp:
             if resp.status not in (200, 206):
+                if errors_out is not None:
+                    errors_out.append(f"HTTP {resp.status}")
                 return (None, 0, False, 999.0)
             cr = resp.headers.get("Content-Range") or ""
             m = re.search(r"/(\d+)$", cr)
@@ -1110,27 +1140,34 @@ def _probe_mirror_range(url: str, timeout_sec: float = 4.5) -> Tuple[Optional[st
             cl = int(resp.headers.get("Content-Length") or 0)
             ar = "bytes" in (resp.headers.get("Accept-Ranges") or "").lower()
             return (url, cl, ar, time.time() - t0)
-    except Exception:
+    except Exception as exc:
+        if errors_out is not None:
+            host = urllib.parse.urlparse(url).hostname or "mirror"
+            errors_out.append(f"{host}:{type(exc).__name__}:{str(exc)[:60]}")
         return (None, 0, False, 999.0)
 
 
-def _rank_healthy_mirrors(candidate_urls: List[str]) -> Tuple[List[str], int, bool]:
+def _rank_healthy_mirrors(
+    candidate_urls: List[str],
+    proxy_url: Optional[str] = None,
+    errors_out: Optional[List[str]] = None,
+) -> Tuple[List[str], int, bool]:
     unique_urls = list(dict.fromkeys([u for u in candidate_urls if u]))
     if not unique_urls:
         return ([], 0, False)
     if len(unique_urls) == 1:
-        u, sz, sr, _ = _probe_mirror_range(unique_urls[0], timeout_sec=6.0)
+        u, sz, sr, _ = _probe_mirror_range(unique_urls[0], timeout_sec=6.0, proxy_url=proxy_url, errors_out=errors_out)
         return ([u] if u else unique_urls, sz, sr)
 
     results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(unique_urls), 6)) as ex:
-        futs = [ex.submit(_probe_mirror_range, u, 4.5) for u in unique_urls]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(unique_urls), 4 if proxy_url else 6)) as ex:
+        futs = [ex.submit(_probe_mirror_range, u, 5.5 if proxy_url else 4.5, proxy_url, errors_out) for u in unique_urls]
         for f in concurrent.futures.as_completed(futs):
             u, sz, sr, latency = f.result()
             if u:
                 results.append((latency, u, sz, sr))
     if not results:
-        return (unique_urls[:1], 0, False)
+        return ([], 0, False)
     results.sort(key=lambda x: x[0])
     healthy_urls = [r[1] for r in results]
     # Keep only mirrors reporting matching non-zero total size when available
@@ -1143,16 +1180,24 @@ def _rank_healthy_mirrors(candidate_urls: List[str]) -> Tuple[List[str], int, bo
     return (healthy_urls, best_size, best_range)
 
 
-def download_stream_to_file(
-    url: str,
+def _download_via_proxy(
+    candidates: List[str],
+    fallback_url: str,
     dest_path: str,
     progress_cb=None,
-    companion_urls: Optional[List[str]] = None,
+    proxy_url: Optional[str] = None,
 ) -> None:
-    """Downloads a media stream using a dynamic work-queue across all healthy mirrors."""
-    candidates = companion_urls if companion_urls else [url]
-    healthy_mirrors, total_size, supports_range = _rank_healthy_mirrors(candidates)
-    primary_url = healthy_mirrors[0] if healthy_mirrors else url
+    probe_errors: List[str] = []
+    healthy_mirrors, total_size, supports_range = _rank_healthy_mirrors(
+        candidates,
+        proxy_url=proxy_url,
+        errors_out=probe_errors,
+    )
+    if not healthy_mirrors:
+        raise RuntimeError(
+            f"No healthy mirrors via {'proxy' if proxy_url else 'direct'} ({'; '.join(probe_errors[:2]) or 'probe failed'})"
+        )
+    primary_url = healthy_mirrors[0] if healthy_mirrors else fallback_url
 
     if total_size >= 2_500_000 and supports_range:
         # Use ~4 MB chunks (4..24 chunks) so fast mirrors pull more work and slow mirrors never stall the tail
@@ -1165,7 +1210,8 @@ def download_stream_to_file(
             if i * part_size <= total_size - 1
         ]
         part_paths = [f"{dest_path}.part{i}" for i in range(len(ranges))]
-        worker_count = min(max(len(healthy_mirrors), 2), 6, len(ranges))
+        max_w = 4 if proxy_url else 6
+        worker_count = min(max(len(healthy_mirrors), 2), max_w, len(ranges))
 
         started_at = time.time()
         done_lock = threading.Lock()
@@ -1207,7 +1253,7 @@ def download_stream_to_file(
                         report_delta(n)
 
                     try:
-                        _download_range_part(mirror, s, e, p, on_bytes=on_chunk)
+                        _download_range_part(mirror, s, e, p, on_bytes=on_chunk, proxy_url=proxy_url)
                         succeeded = True
                         break
                     except Exception as exc:
@@ -1248,7 +1294,36 @@ def download_stream_to_file(
                     except Exception:
                         pass
 
-    _download_single_stream(primary_url, dest_path, progress_cb=lambda d, t: progress_cb(d, t, 0.0) if progress_cb else None)
+    _download_single_stream(
+        primary_url,
+        dest_path,
+        progress_cb=lambda d, t: progress_cb(d, t, 0.0) if progress_cb else None,
+        proxy_url=proxy_url,
+    )
+
+
+def download_stream_to_file(
+    url: str,
+    dest_path: str,
+    progress_cb=None,
+    companion_urls: Optional[List[str]] = None,
+) -> None:
+    """Downloads a media stream using a dynamic work-queue across all healthy mirrors (WARP-first for companions)."""
+    candidates = companion_urls if companion_urls else [url]
+    is_companion = bool(companion_urls) or any("chocolatemoo53.com" in (u or "") for u in candidates)
+    proxy_list: List[Optional[str]] = get_proxy_candidates() if is_companion else [None]
+
+    last_exc: Optional[Exception] = None
+    for proxy_url in proxy_list:
+        route_label = "proxy" if proxy_url else "direct"
+        try:
+            _download_via_proxy(candidates, url, dest_path, progress_cb=progress_cb, proxy_url=proxy_url)
+            return
+        except Exception as exc:
+            last_exc = exc
+            logger.info(f"Stream download route '{route_label}' failed: {exc}")
+            continue
+    raise last_exc or RuntimeError("All mirror download routes failed.")
 
 
 def download_via_invidious(video_id: str, quality: str, out_base: str, is_audio: bool) -> Optional[dict]:
@@ -1555,6 +1630,7 @@ def mux_direct_streams(
     v_itag: Optional[str] = None,
     a_itag: Optional[str] = None,
     job_id: Optional[str] = None,
+    error_out: Optional[Dict[str, str]] = None,
 ) -> Optional[dict]:
     """Downloads pre-extracted googlevideo/companion streams and muxes cleanly via FFmpeg."""
     out_base = os.path.join(CACHE_DIR, f"{media_id}_{safe_tag}")
@@ -1630,6 +1706,8 @@ def mux_direct_streams(
         return {"file_path": final_mp4, "title": title, "ext": "mp4", "size": os.path.getsize(final_mp4), "from_cache": False}
     except Exception as e:
         logger.warning(f"Direct stream muxing failed for {media_id}: {e}")
+        if error_out is not None:
+            error_out["reason"] = f"{type(e).__name__}: {str(e)[:180]}"
         return None
     finally:
         for p in (tmp_video, tmp_audio):
@@ -1664,7 +1742,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.17.0",
+        "version": "2.18.0",
         "cookies_detected": bool(cookie_file),
         "proxy_configured": bool(get_configured_proxy()),
         "warp_proxy_listening": is_warp_proxy_listening(),
@@ -1693,6 +1771,7 @@ def _execute_prepare_payload(payload: PrepareDownloadRequest, job_id: Optional[s
     start_time = time.time()
     try:
         result = None
+        mux_err: Dict[str, str] = {}
         if payload.video_stream_url or payload.audio_stream_url or payload.v_itag or payload.a_itag:
             media_id = yt_id or re.sub(r'[^a-zA-Z0-9]', '', raw_url)[:20]
             q_slug = re.sub(r'[^a-zA-Z0-9]', '', (payload.quality or "1080p").lower())[:12] or "best"
@@ -1706,13 +1785,20 @@ def _execute_prepare_payload(payload: PrepareDownloadRequest, job_id: Optional[s
                 v_itag=payload.v_itag,
                 a_itag=payload.a_itag,
                 job_id=job_id,
+                error_out=mux_err,
             )
 
         if not result:
             if payload.video_stream_url or payload.audio_stream_url or payload.v_itag or payload.a_itag:
+                reason = mux_err.get("reason")
+                detail = (
+                    f"High-speed mirror merge could not complete ({reason}); switching to direct browser mode."
+                    if reason
+                    else "High-speed mirror merge could not complete right now; switching to direct browser mode."
+                )
                 raise HTTPException(
                     status_code=502,
-                    detail="High-speed mirror merge could not complete right now; switching to direct browser mode.",
+                    detail=detail,
                 )
             _update_job(job_id, percent=25, stage="downloading", detail="Fetching video via backup extractor...")
             result = download_media_with_ytdlp(target_url, payload.quality or "1080p", payload.format_id)
@@ -1894,49 +1980,61 @@ def stream_mux_direct(
 
     proc = None
     first_chunk = b""
+    last_stderr = ""
 
-    for host in hosts:
-        a_url = f"https://{host}/companion/latest_version?id={clean_vid}&itag={clean_a_itag}&local=true"
-        if clean_mode == "mp3":
-            cmd = [
-                "ffmpeg", "-loglevel", "error",
-                "-user_agent", ua, "-i", a_url,
-                "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", "pipe:1",
-            ]
-        else:
-            v_url = f"https://{host}/companion/latest_version?id={clean_vid}&itag={clean_v_itag}&local=true"
-            fmt_flags = (
-                ["-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof"]
-                if clean_mode == "mp4"
-                else (["-f", "webm"] if clean_mode == "webm" else ["-f", "matroska"])
+    for proxy_url in get_proxy_candidates():
+        proxy_args = ["-http_proxy", proxy_url] if proxy_url else []
+        for host in hosts:
+            a_url = f"https://{host}/companion/latest_version?id={clean_vid}&itag={clean_a_itag}&local=true"
+            if clean_mode == "mp3":
+                cmd = [
+                    "ffmpeg", "-loglevel", "error",
+                    *proxy_args, "-user_agent", ua, "-i", a_url,
+                    "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", "pipe:1",
+                ]
+            else:
+                v_url = f"https://{host}/companion/latest_version?id={clean_vid}&itag={clean_v_itag}&local=true"
+                fmt_flags = (
+                    ["-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof"]
+                    if clean_mode == "mp4"
+                    else (["-f", "webm"] if clean_mode == "webm" else ["-f", "matroska"])
+                )
+                cmd = [
+                    "ffmpeg", "-loglevel", "error",
+                    *proxy_args, "-user_agent", ua, "-i", v_url,
+                    *proxy_args, "-user_agent", ua, "-i", a_url,
+                    "-c:v", "copy", "-c:a", "copy",
+                    *fmt_flags, "pipe:1",
+                ]
+
+            candidate_proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
-            cmd = [
-                "ffmpeg", "-loglevel", "error",
-                "-user_agent", ua, "-i", v_url,
-                "-user_agent", ua, "-i", a_url,
-                "-c:v", "copy", "-c:a", "copy",
-                *fmt_flags, "pipe:1",
-            ]
+            chunk = candidate_proc.stdout.read(32768) if candidate_proc.stdout else b""
+            if chunk:
+                proc = candidate_proc
+                first_chunk = chunk
+                break
 
-        candidate_proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        chunk = candidate_proc.stdout.read(32768) if candidate_proc.stdout else b""
-        if chunk:
-            proc = candidate_proc
-            first_chunk = chunk
+            try:
+                candidate_proc.kill()
+                _, err_b = candidate_proc.communicate(timeout=2)
+                if err_b:
+                    last_stderr = err_b.decode("utf-8", errors="ignore").strip()[-180:]
+            except Exception:
+                pass
+        if proc and first_chunk:
             break
 
-        try:
-            candidate_proc.kill()
-            candidate_proc.wait(timeout=2)
-        except Exception:
-            pass
-
     if not proc or not first_chunk:
-        raise HTTPException(status_code=502, detail="Unable to stream-mux from companion gateways.")
+        detail = (
+            f"Unable to stream-mux from companion gateways ({last_stderr})."
+            if last_stderr
+            else "Unable to stream-mux from companion gateways."
+        )
+        raise HTTPException(status_code=502, detail=detail)
 
     safe_title = re.sub(r'[\\/*?:"<>|]', "", title or "video").strip()[:60] or "video"
     ascii_title = re.sub(r"[^\x20-\x7E]", "_", safe_title).strip() or "video"
