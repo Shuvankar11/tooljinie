@@ -2,7 +2,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse, RedirectResponse, JSONResponse
 from pydantic import BaseModel
-from typing import Any, Dict, Optional, List
+from typing import Any, Dict, Optional, List, Tuple
 import yt_dlp
 import logging
 import os
@@ -1073,16 +1073,74 @@ def _download_range_part(url: str, start: int, end: int, part_path: str, on_byte
             "Range": f"bytes={start}-{end}",
         },
     )
-    with urllib.request.urlopen(req, timeout=45) as resp, open(part_path, "wb") as out_f:
+    with urllib.request.urlopen(req, timeout=22) as resp, open(part_path, "wb") as out_f:
         if resp.status not in (200, 206):
             raise RuntimeError(f"Unexpected range HTTP {resp.status}")
+        expected_len = end - start + 1
+        written = 0
         while True:
             chunk = resp.read(128 * 1024)
             if not chunk:
                 break
             out_f.write(chunk)
+            written += len(chunk)
             if on_bytes:
                 on_bytes(len(chunk))
+        if resp.status == 206 and written < expected_len:
+            raise RuntimeError(f"Truncated range part ({written}/{expected_len})")
+
+
+def _probe_mirror_range(url: str, timeout_sec: float = 4.5) -> Tuple[Optional[str], int, bool, float]:
+    t0 = time.time()
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+                "Range": "bytes=0-0",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            if resp.status not in (200, 206):
+                return (None, 0, False, 999.0)
+            cr = resp.headers.get("Content-Range") or ""
+            m = re.search(r"/(\d+)$", cr)
+            if m:
+                return (url, int(m.group(1)), True, time.time() - t0)
+            cl = int(resp.headers.get("Content-Length") or 0)
+            ar = "bytes" in (resp.headers.get("Accept-Ranges") or "").lower()
+            return (url, cl, ar, time.time() - t0)
+    except Exception:
+        return (None, 0, False, 999.0)
+
+
+def _rank_healthy_mirrors(candidate_urls: List[str]) -> Tuple[List[str], int, bool]:
+    unique_urls = list(dict.fromkeys([u for u in candidate_urls if u]))
+    if not unique_urls:
+        return ([], 0, False)
+    if len(unique_urls) == 1:
+        u, sz, sr, _ = _probe_mirror_range(unique_urls[0], timeout_sec=6.0)
+        return ([u] if u else unique_urls, sz, sr)
+
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(unique_urls), 6)) as ex:
+        futs = [ex.submit(_probe_mirror_range, u, 4.5) for u in unique_urls]
+        for f in concurrent.futures.as_completed(futs):
+            u, sz, sr, latency = f.result()
+            if u:
+                results.append((latency, u, sz, sr))
+    if not results:
+        return (unique_urls[:1], 0, False)
+    results.sort(key=lambda x: x[0])
+    healthy_urls = [r[1] for r in results]
+    # Keep only mirrors reporting matching non-zero total size when available
+    best_size = next((r[2] for r in results if r[2] > 0), 0)
+    best_range = any(r[3] for r in results)
+    if best_size > 0:
+        matching = [r[1] for r in results if r[2] in (0, best_size)]
+        if matching:
+            healthy_urls = matching
+    return (healthy_urls, best_size, best_range)
 
 
 def download_stream_to_file(
@@ -1091,66 +1149,86 @@ def download_stream_to_file(
     progress_cb=None,
     companion_urls: Optional[List[str]] = None,
 ) -> None:
-    """Downloads a media stream using parallel HTTP byte-range threads across mirrors when supported."""
-    total_size = 0
-    supports_range = False
-    try:
-        probe_req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-                "Range": "bytes=0-0",
-            },
-        )
-        with urllib.request.urlopen(probe_req, timeout=6) as presp:
-            cr = presp.headers.get("Content-Range") or ""
-            m = re.search(r"/(\d+)$", cr)
-            if m:
-                total_size = int(m.group(1))
-                supports_range = True
-            else:
-                total_size = int(presp.headers.get("Content-Length") or 0)
-                supports_range = "bytes" in (presp.headers.get("Accept-Ranges") or "").lower()
-    except Exception:
-        total_size = 0
+    """Downloads a media stream using a dynamic work-queue across all healthy mirrors."""
+    candidates = companion_urls if companion_urls else [url]
+    healthy_mirrors, total_size, supports_range = _rank_healthy_mirrors(candidates)
+    primary_url = healthy_mirrors[0] if healthy_mirrors else url
 
     if total_size >= 2_500_000 and supports_range:
-        num_parts = 4
-        part_size = total_size // num_parts
+        # Use ~4 MB chunks (4..24 chunks) so fast mirrors pull more work and slow mirrors never stall the tail
+        chunk_target = 4 * 1024 * 1024
+        num_parts = max(4, min(24, (total_size + chunk_target - 1) // chunk_target))
+        part_size = (total_size + num_parts - 1) // num_parts
         ranges = [
-            (i * part_size, (total_size - 1) if i == num_parts - 1 else ((i + 1) * part_size - 1))
+            (i * part_size, min(total_size - 1, (i + 1) * part_size - 1))
             for i in range(num_parts)
+            if i * part_size <= total_size - 1
         ]
-        part_paths = [f"{dest_path}.part{i}" for i in range(num_parts)]
-        url_pool = companion_urls if companion_urls else [url]
+        part_paths = [f"{dest_path}.part{i}" for i in range(len(ranges))]
+        worker_count = min(max(len(healthy_mirrors), 2), 6, len(ranges))
+
+        started_at = time.time()
         done_lock = threading.Lock()
         done_counter = [0]
 
-        def add_bytes(n: int) -> None:
+        def report_delta(delta: int) -> None:
             if not progress_cb:
                 return
             with done_lock:
-                done_counter[0] += n
-                progress_cb(done_counter[0], total_size)
+                done_counter[0] = min(total_size, done_counter[0] + delta)
+                elapsed = max(0.1, time.time() - started_at)
+                progress_cb(done_counter[0], total_size, done_counter[0] / elapsed)
 
         if progress_cb:
-            progress_cb(0, total_size)
+            progress_cb(0, total_size, 0.0)
+
+        import queue
+        work_q: "queue.Queue[Tuple[int, int, int, str]]" = queue.Queue()
+        for idx, ((s, e), p) in enumerate(zip(ranges, part_paths)):
+            work_q.put((idx, s, e, p))
+
+        fatal_err: List[Exception] = []
+        stop_event = threading.Event()
+
+        def worker(worker_idx: int) -> None:
+            while not stop_event.is_set():
+                try:
+                    idx, s, e, p = work_q.get_nowait()
+                except queue.Empty:
+                    return
+                last_exc: Optional[Exception] = None
+                succeeded = False
+                for attempt in range(3):
+                    mirror = healthy_mirrors[(worker_idx + idx + attempt) % len(healthy_mirrors)]
+                    part_written = [0]
+
+                    def on_chunk(n: int) -> None:
+                        part_written[0] += n
+                        report_delta(n)
+
+                    try:
+                        _download_range_part(mirror, s, e, p, on_bytes=on_chunk)
+                        succeeded = True
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        # Roll back partial bytes reported from failed attempt so progress stays accurate
+                        if part_written[0] > 0:
+                            with done_lock:
+                                done_counter[0] = max(0, done_counter[0] - part_written[0])
+                        continue
+                if not succeeded:
+                    fatal_err.append(last_exc or RuntimeError(f"Chunk {idx} failed"))
+                    stop_event.set()
+                    return
 
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=num_parts) as ex:
-                futs = [
-                    ex.submit(
-                        _download_range_part,
-                        url_pool[idx % len(url_pool)],
-                        s,
-                        e,
-                        p,
-                        add_bytes,
-                    )
-                    for idx, ((s, e), p) in enumerate(zip(ranges, part_paths))
-                ]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as ex:
+                futs = [ex.submit(worker, wi) for wi in range(worker_count)]
                 for f in futs:
                     f.result()
+            if fatal_err:
+                raise fatal_err[0]
             with open(dest_path, "wb") as out_f:
                 for p in part_paths:
                     with open(p, "rb") as pf:
@@ -1161,7 +1239,7 @@ def download_stream_to_file(
                             out_f.write(buf)
             return
         except Exception as range_err:
-            logger.debug(f"Parallel range fetch fallback to single stream: {range_err}")
+            logger.debug(f"Dynamic multi-mirror fetch fallback to single stream: {range_err}")
         finally:
             for p in part_paths:
                 if os.path.exists(p):
@@ -1170,7 +1248,7 @@ def download_stream_to_file(
                     except Exception:
                         pass
 
-    _download_single_stream(url, dest_path, progress_cb=progress_cb)
+    _download_single_stream(primary_url, dest_path, progress_cb=lambda d, t: progress_cb(d, t, 0.0) if progress_cb else None)
 
 
 def download_via_invidious(video_id: str, quality: str, out_base: str, is_audio: bool) -> Optional[dict]:
@@ -1293,7 +1371,7 @@ def _build_invidious_companion_proxy(video_id: str, itag: Optional[str], stream_
     clean_itag = str(itag or "").strip()
     if not re.fullmatch(r"\d{1,4}", clean_itag):
         return None
-    issuer = _extract_issuer_host(stream_url) or "yt-comp2.chocolatemoo53.com"
+    issuer = _extract_issuer_host(stream_url) or "yt-comp4.chocolatemoo53.com"
     return f"https://{issuer}/companion/latest_version?id={video_id}&itag={clean_itag}&local=true"
 
 
@@ -1405,12 +1483,7 @@ def is_allowed_googlevideo_url(raw_url: Optional[str]) -> bool:
         return parsed.scheme == "https" and (
             host == "googlevideo.com"
             or host.endswith(".googlevideo.com")
-            or host in (
-                "yt-comp1.chocolatemoo53.com",
-                "yt-comp2.chocolatemoo53.com",
-                "yt-comp3.chocolatemoo53.com",
-                "yt-comp4.chocolatemoo53.com",
-            )
+            or bool(re.fullmatch(r"yt-comp\d+\.chocolatemoo53\.com", host))
         )
     except Exception:
         return False
@@ -1450,27 +1523,24 @@ def _download_with_invidious_proxy_fallback(
     if itag and re.fullmatch(r"[\w-]{11}", video_id):
         hosts = [
             *( [issuer] if issuer else [] ),
-            "yt-comp2.chocolatemoo53.com",
-            "yt-comp3.chocolatemoo53.com",
-            "yt-comp1.chocolatemoo53.com",
             "yt-comp4.chocolatemoo53.com",
+            "yt-comp6.chocolatemoo53.com",
+            "yt-comp1.chocolatemoo53.com",
+            "yt-comp3.chocolatemoo53.com",
+            "yt-comp5.chocolatemoo53.com",
+            "yt-comp2.chocolatemoo53.com",
         ]
         proxy_candidates = [
             f"https://{h}/companion/latest_version?id={video_id}&itag={itag}&local=true"
             for h in list(dict.fromkeys(hosts))
         ]
-        multi_pool = proxy_candidates[:3]
-        for proxy_url in proxy_candidates:
-            try:
-                download_stream_to_file(
-                    proxy_url,
-                    dest_path,
-                    progress_cb=progress_cb,
-                    companion_urls=multi_pool,
-                )
-                return
-            except Exception as proxy_err:
-                logger.warning(f"Companion proxy {proxy_url.split('/')[2]} failed: {proxy_err}")
+        download_stream_to_file(
+            proxy_candidates[0],
+            dest_path,
+            progress_cb=progress_cb,
+            companion_urls=proxy_candidates,
+        )
+        return
 
     download_stream_to_file(stream_url, dest_path, progress_cb=progress_cb)
 
@@ -1496,14 +1566,14 @@ def mux_direct_streams(
         and v_itag
         and re.fullmatch(r"\d{1,4}", str(v_itag).strip())
     ):
-        video_stream_url = f"https://yt-comp2.chocolatemoo53.com/companion/latest_version?id={media_id}&itag={str(v_itag).strip()}&local=true"
+        video_stream_url = f"https://yt-comp4.chocolatemoo53.com/companion/latest_version?id={media_id}&itag={str(v_itag).strip()}&local=true"
     if (
         not is_allowed_googlevideo_url(audio_stream_url)
         and re.fullmatch(r"[\w-]{11}", media_id)
         and a_itag
         and re.fullmatch(r"\d{1,4}", str(a_itag).strip())
     ):
-        audio_stream_url = f"https://yt-comp2.chocolatemoo53.com/companion/latest_version?id={media_id}&itag={str(a_itag).strip()}&local=true"
+        audio_stream_url = f"https://yt-comp4.chocolatemoo53.com/companion/latest_version?id={media_id}&itag={str(a_itag).strip()}&local=true"
     try:
         if is_audio:
             if not is_allowed_googlevideo_url(audio_stream_url):
@@ -1513,9 +1583,9 @@ def mux_direct_streams(
                 _update_job(job_id, percent=100, stage="ready", detail="Cached audio ready!")
                 return {"file_path": final_mp3, "title": title, "ext": "mp3", "size": os.path.getsize(final_mp3), "from_cache": True}
 
-            def on_aud(done: int, total: int) -> None:
+            def on_aud(done: int, total: int, speed_bps: float = 0.0) -> None:
                 pct = min(80, max(10, int((done / total) * 80))) if total > 0 else 40
-                _update_job(job_id, percent=pct, stage="downloading", downloaded_bytes=done, total_bytes=total, detail="Fetching audio stream...")
+                _update_job(job_id, percent=pct, stage="downloading", downloaded_bytes=done, total_bytes=total, speed_bps=round(speed_bps), detail="Fetching audio stream...")
 
             _download_with_invidious_proxy_fallback(audio_stream_url, tmp_audio, media_id, progress_cb=on_aud)
             _update_job(job_id, percent=88, stage="merging", detail="Converting MP3...")
@@ -1535,9 +1605,9 @@ def mux_direct_streams(
             return {"file_path": final_mp4, "title": title, "ext": "mp4", "size": os.path.getsize(final_mp4), "from_cache": True}
 
         if is_allowed_googlevideo_url(audio_stream_url) and audio_stream_url != video_stream_url:
-            def on_vid(done: int, total: int) -> None:
+            def on_vid(done: int, total: int, speed_bps: float = 0.0) -> None:
                 pct = min(85, max(8, int((done / total) * 82))) if total > 0 else 35
-                _update_job(job_id, percent=pct, stage="downloading", downloaded_bytes=done, total_bytes=total, detail="Downloading HD video + audio streams...")
+                _update_job(job_id, percent=pct, stage="downloading", downloaded_bytes=done, total_bytes=total, speed_bps=round(speed_bps), detail="Downloading HD video + audio...")
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
                 fv = ex.submit(_download_with_invidious_proxy_fallback, video_stream_url, tmp_video, media_id, on_vid)
@@ -1552,9 +1622,9 @@ def mux_direct_streams(
                 stderr=subprocess.PIPE,
             )
         else:
-            def on_prog(done: int, total: int) -> None:
+            def on_prog(done: int, total: int, speed_bps: float = 0.0) -> None:
                 pct = min(90, max(10, int((done / total) * 90))) if total > 0 else 45
-                _update_job(job_id, percent=pct, stage="downloading", downloaded_bytes=done, total_bytes=total, detail="Downloading MP4 stream...")
+                _update_job(job_id, percent=pct, stage="downloading", downloaded_bytes=done, total_bytes=total, speed_bps=round(speed_bps), detail="Downloading MP4 stream...")
             _download_with_invidious_proxy_fallback(video_stream_url, final_mp4, media_id, progress_cb=on_prog)
 
         return {"file_path": final_mp4, "title": title, "ext": "mp4", "size": os.path.getsize(final_mp4), "from_cache": False}
@@ -1594,7 +1664,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.16.0",
+        "version": "2.17.0",
         "cookies_detected": bool(cookie_file),
         "proxy_configured": bool(get_configured_proxy()),
         "warp_proxy_listening": is_warp_proxy_listening(),
@@ -1639,12 +1709,12 @@ def _execute_prepare_payload(payload: PrepareDownloadRequest, job_id: Optional[s
             )
 
         if not result:
-            if (payload.video_stream_url or payload.audio_stream_url) and not (payload.v_itag or payload.a_itag):
+            if payload.video_stream_url or payload.audio_stream_url or payload.v_itag or payload.a_itag:
                 raise HTTPException(
                     status_code=502,
-                    detail="Direct stream muxing blocked on cloud IP; falling back to direct browser stream.",
+                    detail="High-speed mirror merge could not complete right now; switching to direct browser mode.",
                 )
-            _update_job(job_id, percent=25, stage="downloading", detail="Downloading via cloud extractor...")
+            _update_job(job_id, percent=25, stage="downloading", detail="Fetching video via backup extractor...")
             result = download_media_with_ytdlp(target_url, payload.quality or "1080p", payload.format_id)
         elapsed = round(time.time() - start_time, 2)
         base_name = os.path.basename(result["file_path"])
@@ -1814,10 +1884,12 @@ def stream_mux_direct(
 
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
     hosts = [
-        "yt-comp2.chocolatemoo53.com",
         "yt-comp4.chocolatemoo53.com",
-        "yt-comp3.chocolatemoo53.com",
+        "yt-comp6.chocolatemoo53.com",
         "yt-comp1.chocolatemoo53.com",
+        "yt-comp3.chocolatemoo53.com",
+        "yt-comp5.chocolatemoo53.com",
+        "yt-comp2.chocolatemoo53.com",
     ]
 
     proc = None

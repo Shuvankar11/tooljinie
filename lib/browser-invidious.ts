@@ -86,7 +86,7 @@ function buildCompanionProxyUrl(
   // yt.chocolatemoo53.com/latest_version sends 302 without ACAO header, whereas yt-comp1..4
   // companion endpoints emit Access-Control-Allow-Origin: * on every hop for browser fetch().
   if (cleanBase === 'https://yt.chocolatemoo53.com') {
-    const issuerHost = extractIssuerHost(streamUrl) || 'yt-comp2.chocolatemoo53.com';
+    const issuerHost = extractIssuerHost(streamUrl) || 'yt-comp4.chocolatemoo53.com';
     return `https://${issuerHost}/companion/latest_version?id=${encodeURIComponent(videoId)}&itag=${cleanItag}&local=true`;
   }
   return `${cleanBase}/latest_version?id=${encodeURIComponent(videoId)}&itag=${cleanItag}&local=true`;

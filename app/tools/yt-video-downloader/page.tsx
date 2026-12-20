@@ -249,6 +249,7 @@ export default function YtVideoDownloaderPage() {
         }, 7000);
       };
 
+      let cloudJobFailed = false;
       try {
         const startRes = await fetchWithTimeout(
           `${activeBase}/api/prepare-start`,
@@ -262,8 +263,9 @@ export default function YtVideoDownloaderPage() {
         const startJson = await startRes.json().catch(() => null);
         if (startRes.ok && startJson?.job_id) {
           const startedAt = Date.now();
-          while (Date.now() - startedAt < 120000) {
-            await new Promise((r) => setTimeout(r, 550));
+          let highestPct = 5;
+          while (Date.now() - startedAt < 150000) {
+            await new Promise((r) => setTimeout(r, 500));
             const stRes = await fetchWithTimeout(
               `${activeBase}/api/prepare-status/${startJson.job_id}`,
               {},
@@ -271,50 +273,66 @@ export default function YtVideoDownloaderPage() {
             );
             const st = await stRes.json().catch(() => null);
             if (!stRes.ok || !st) continue;
+            if (st.stage === 'error') {
+              cloudJobFailed = true;
+              break;
+            }
+            const rawPct = Math.max(5, Math.min(100, Number(st.percent || 5)));
+            highestPct = Math.max(highestPct, rawPct);
             const mbDone = formatBytes(st.downloaded_bytes);
             const mbTotal = formatBytes(st.total_bytes);
+            const speedBps = Number(st.speed_bps || 0);
+            const speedTxt =
+              speedBps > 0 ? ` • ${(speedBps / (1024 * 1024)).toFixed(1)} MB/s` : '';
+            const remainBytes =
+              speedBps > 0 && st.total_bytes > st.downloaded_bytes
+                ? st.total_bytes - st.downloaded_bytes
+                : 0;
+            const etaTxt =
+              remainBytes > 0 ? ` • ~${Math.max(1, Math.round(remainBytes / speedBps))}s left` : '';
             const mbNote = mbDone && mbTotal ? ` (${mbDone} / ${mbTotal})` : '';
+            const cleanDetail = `${st.detail || 'Preparing file...'}${mbNote}${speedTxt}${etaTxt}`;
             setPrepareProgress({
-              percent: Math.max(5, Math.min(100, Number(st.percent || 5))),
-              detail: `${st.detail || 'Processing...'}${mbNote}`,
+              percent: highestPct,
+              detail: cleanDetail,
             });
-            setDownloadStatusMsg(`⚡ ${st.percent || 5}% — ${st.detail || 'Processing...'}${mbNote}`);
+            setDownloadStatusMsg(`⚡ ${highestPct}% — ${cleanDetail}`);
             if (st.stage === 'ready' && st.result?.download_url) {
               finishCachedDownload(st.result);
               return;
             }
-            if (st.stage === 'error') {
-              throw new Error(st.error || 'Preparation failed');
-            }
           }
         }
       } catch (asyncErr) {
-        console.warn('Async prepare-start fallback to blocking prepare-download:', asyncErr);
+        console.warn('Async prepare-start unavailable, trying fallback:', asyncErr);
       }
 
-      setDownloadStatusMsg(
-        isAudio
-          ? '⚡ Preparing high-quality MP3 with exact file size...'
-          : `⚡ Fast-merging ${label || quality} with audio for exact file size...`
-      );
-      try {
-        const res = await fetchWithTimeout(
-          `${activeBase}/api/prepare-download`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: reqBody,
-          },
-          120000
+      // Only try blocking /api/prepare-download if /api/prepare-start was unavailable (NOT when backend job already failed)
+      if (!cloudJobFailed) {
+        setDownloadStatusMsg(
+          isAudio
+            ? '⚡ Preparing high-quality MP3 with exact file size...'
+            : `⚡ Fast-merging ${label || quality} with audio for exact file size...`
         );
+        try {
+          const res = await fetchWithTimeout(
+            `${activeBase}/api/prepare-download`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: reqBody,
+            },
+            120000
+          );
 
-        const data = await res.json().catch(() => null);
-        if (res.ok && data?.download_url) {
-          finishCachedDownload(data);
-          return;
+          const data = await res.json().catch(() => null);
+          if (res.ok && data?.download_url) {
+            finishCachedDownload(data);
+            return;
+          }
+        } catch (prepareErr) {
+          console.warn('Cloud prepare-download failed, trying browser mux fallback:', prepareErr);
         }
-      } catch (prepareErr) {
-        console.warn('Cloud prepare-download failed, trying browser mux fallback:', prepareErr);
       }
       setPrepareProgress(null);
 
@@ -749,7 +767,7 @@ export default function YtVideoDownloaderPage() {
               <Film className="w-4 h-4 text-blue-600" /> Available Qualities &amp; Audio Formats
             </h4>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {/* Standalone Audio Card (if not already present in formats) */}
               {extractedData.audio_url &&
                 !extractedData.formats.some((f) => !f.has_video && f.has_audio) && (
@@ -801,22 +819,24 @@ export default function YtVideoDownloaderPage() {
                         : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-850'
                     }`}
                   >
-                    <div className="truncate mr-2">
-                      <span className="font-bold text-xs text-slate-900 dark:text-white block truncate">
-                        {fmt.format_note || fmt.resolution || `Stream #${idx + 1}`}
+                    <div className="min-w-0 flex-1 mr-3">
+                      <span className="font-bold text-xs sm:text-sm text-slate-900 dark:text-white block truncate">
+                        {isAudioOnly
+                          ? 'MP3 Audio'
+                          : (fmt.resolution || fmt.format_note || `Quality #${idx + 1}`).replace(/Video\s*\+\s*Audio/i, '').trim()}
                       </span>
-                      <span className="text-[10px] flex items-center gap-1.5 mt-0.5">
+                      <span className="text-[11px] flex items-center gap-1.5 mt-0.5 flex-wrap">
                         {isCombined ? (
                           <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                            ✓ Complete Video + Song
+                            ✓ Video + Audio
                           </span>
                         ) : isAudioOnly ? (
                           <span className="text-purple-600 dark:text-purple-400 font-semibold">
-                            ♫ MP3 Audio / Song Only
+                            ♫ Audio Only
                           </span>
                         ) : (
                           <span className="text-blue-600 dark:text-blue-400 font-semibold">
-                            ✓ HD Video + Merged Audio
+                            ✓ HD Video + Audio
                           </span>
                         )}
                         {sizeText && <span className="text-slate-400">• {sizeText}</span>}
