@@ -348,9 +348,10 @@ function getEffectiveBrowserStreamLimit(): number {
   if (typeof navigator === 'undefined') return MAX_BROWSER_STREAM_BYTES;
   const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
   const memGb = Number((navigator as Navigator & { deviceMemory?: number }).deviceMemory || 0);
-  if (isMobile || (memGb > 0 && memGb <= 3)) {
-    return 240 * 1024 * 1024; // 240 MB mobile safety ceiling; larger files use cloud cache
-  }
+  if (memGb >= 6) return 520 * 1024 * 1024; // Modern 6-12GB phones & desktops easily handle 1080p
+  if (memGb >= 4) return 460 * 1024 * 1024; // 4GB devices handle up to ~460MB with single-buffer slices
+  if (isMobile && memGb === 0) return 340 * 1024 * 1024; // iOS Safari / unknown mobile RAM
+  if (memGb > 0 && memGb <= 3) return 240 * 1024 * 1024; // Low-RAM safety ceiling
   return MAX_BROWSER_STREAM_BYTES;
 }
 

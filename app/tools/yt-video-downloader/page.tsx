@@ -61,6 +61,15 @@ function formatBytes(bytes?: number): string {
 }
 
 function triggerBrowserDownload(href: string, filename: string): void {
+  if (href.includes('/api/stream-mux')) {
+    // Use hidden iframe so a slow or failing stream never replaces the ToolJinie tab with raw JSON
+    const frame = document.createElement('iframe');
+    frame.style.display = 'none';
+    frame.src = href;
+    document.body.appendChild(frame);
+    setTimeout(() => frame.remove(), 30000);
+    return;
+  }
   const link = document.createElement('a');
   link.href = href;
   link.download = filename;
@@ -422,7 +431,7 @@ export default function YtVideoDownloaderPage() {
       }
       setPrepareProgress(null);
 
-      // Final Fallback: Live stream-mux or direct progressive link
+      // Final Fallback: Live stream-mux only when non-yt-comp2 or direct progressive link
       if (engineMode !== 'local-python' && extractedData?.videoId && matchedFormat?.proxy_url && (isAudio || vItag)) {
         const streamMode = isAudio ? 'mp3' : 'mp4';
         const params = new URLSearchParams({
@@ -814,17 +823,17 @@ export default function YtVideoDownloaderPage() {
               )}
               {instantStreamAction && prepareProgress && prepareProgress.percent < 95 && (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-emerald-900/80 dark:text-emerald-200/80">
-                  <span>Exact file size preparing at multi-mirror speed...</span>
+                  <span>Multi-mirror fast download running (exact file size)...</span>
                   <button
                     type="button"
                     onClick={() => {
                       triggerBrowserDownload(instantStreamAction.href, instantStreamAction.filename);
                       setInstantStreamAction(null);
-                      setDownloadStatusMsg('✓ Instant live download started in your Chrome Downloads bar!');
+                      setDownloadStatusMsg('✓ Sent to Chrome Downloads! (For huge mobile videos, 720p/480p downloads fastest.)');
                     }}
                     className="font-bold text-emerald-700 dark:text-emerald-300 underline hover:opacity-80 cursor-pointer"
                   >
-                    Start immediately in Chrome →
+                    Try instant Chrome bar →
                   </button>
                 </div>
               )}
