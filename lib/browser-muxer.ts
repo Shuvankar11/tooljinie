@@ -159,16 +159,35 @@ async function fetchStreamBytes(
   return readStreamSequentially(res, totalBytes, onProgress);
 }
 
+export interface BrowserMuxProgress {
+  percent: number;
+  loaded: number;
+  total: number;
+  speedBps: number;
+  etaSec: number;
+  detail: string;
+}
+
 export interface BrowserMuxResult {
   blobUrl: string;
   filename: string;
   size: number;
 }
 
+function getEffectiveBrowserStreamLimit(): number {
+  if (typeof navigator === 'undefined') return MAX_BROWSER_STREAM_BYTES;
+  const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+  const memGb = Number((navigator as Navigator & { deviceMemory?: number }).deviceMemory || 0);
+  if (isMobile || (memGb > 0 && memGb <= 3)) {
+    return 240 * 1024 * 1024; // 240 MB mobile safety ceiling; larger files use cloud cache
+  }
+  return MAX_BROWSER_STREAM_BYTES;
+}
+
 /**
- * Downloads video + audio streams via 6-connection parallel CORS fetches inside the browser,
- * losslessly stream-copies them with FFmpeg.wasm (-c:v copy -c:a copy) in ~1-2s,
- * and returns a local Blob URL ready for Chrome Save-As download.
+ * Downloads video + audio streams directly in the browser at full broadband speed,
+ * losslessly stream-copies them with FFmpeg.wasm (-c:v copy -c:a copy +faststart) in ~1-2s,
+ * and returns a local Blob URL ready for instant Chrome download with exact file size.
  */
 export async function muxVideoAndAudioInBrowser(options: {
   videoProxyUrl: string;
@@ -179,25 +198,50 @@ export async function muxVideoAndAudioInBrowser(options: {
   title: string;
   isProgressive?: boolean;
   onStatus: (msg: string) => void;
+  onProgress?: (info: BrowserMuxProgress) => void;
 }): Promise<BrowserMuxResult> {
   const safeName = sanitizeBaseFilename(options.title);
   const startMs = Date.now();
   const isWebm = options.videoExt === 'webm';
   const chosenAudioUrl =
     isWebm && options.audioWebmProxyUrl ? options.audioWebmProxyUrl : options.audioProxyUrl;
+  const streamLimit = getEffectiveBrowserStreamLimit();
+  if (options.videoSizeApprox && options.videoSizeApprox > streamLimit) {
+    throw new Error('File exceeds in-browser memory limit; using cloud preparation.');
+  }
 
+  let highestPct = 5;
   const formatProgressMsg = (loaded: number, total: number) => {
-    const elapsedSec = Math.max(0.5, (Date.now() - startMs) / 1000);
-    const speedMbps = (loaded / (1024 * 1024) / elapsedSec).toFixed(1);
-    const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
+    const elapsedSec = Math.max(0.4, (Date.now() - startMs) / 1000);
+    const speedBps = loaded / elapsedSec;
+    const speedMbps = (speedBps / (1024 * 1024)).toFixed(1);
+    const rawPct = total > 0 ? Math.min(92, Math.max(5, Math.round((loaded / total) * 92))) : 15;
+    highestPct = Math.max(highestPct, rawPct);
+    const etaSec = speedBps > 0 && total > loaded ? Math.max(1, Math.round((total - loaded) / speedBps)) : 0;
     const totalStr = total > 0 ? ` / ${formatMb(total)}` : '';
-    options.onStatus(
-      `⚡ Downloading (${pct}% • ${formatMb(loaded)}${totalStr} • ${speedMbps} MB/s)...`
-    );
+    const etaStr = etaSec > 0 ? ` • ~${etaSec}s left` : '';
+    const detail = `Downloading HD Video + Audio (${formatMb(loaded)}${totalStr} • ${speedMbps} MB/s${etaStr})`;
+    options.onProgress?.({
+      percent: highestPct,
+      loaded,
+      total,
+      speedBps,
+      etaSec,
+      detail,
+    });
+    options.onStatus(`⚡ ${highestPct}% — ${detail}`);
   };
 
   if (options.isProgressive || !chosenAudioUrl) {
-    options.onStatus('⚡ Starting parallel high-speed download...');
+    options.onProgress?.({
+      percent: 5,
+      loaded: 0,
+      total: options.videoSizeApprox || 0,
+      speedBps: 0,
+      etaSec: 0,
+      detail: 'Starting instant download...',
+    });
+    options.onStatus('⚡ Starting instant download...');
     const bytes = await fetchStreamBytes(
       options.videoProxyUrl,
       options.videoSizeApprox,
@@ -220,9 +264,19 @@ export async function muxVideoAndAudioInBrowser(options: {
     formatProgressMsg(vLoaded + aLoaded, vTotal + aTotal);
   };
 
-  options.onStatus('⚡ Starting 6x parallel HD Video + Audio download...');
+  options.onProgress?.({
+    percent: 5,
+    loaded: 0,
+    total: options.videoSizeApprox || 0,
+    speedBps: 0,
+    etaSec: 0,
+    detail: 'Starting instant HD download...',
+  });
+  options.onStatus('⚡ Starting instant HD Video + Audio download...');
   const [ffmpeg, videoBytes, audioBytes] = await Promise.all([
-    getBrowserFFmpeg(options.onStatus),
+    getBrowserFFmpeg((msg) => {
+      if (!vLoaded && !aLoaded) options.onStatus(msg);
+    }),
     fetchStreamBytes(options.videoProxyUrl, options.videoSizeApprox, (l, t) => {
       vLoaded = l;
       if (t > 0) vTotal = t;
@@ -247,7 +301,16 @@ export async function muxVideoAndAudioInBrowser(options: {
     : 'video/mp4';
   const outFile = `out.${outExt}`;
 
-  options.onStatus(`🔧 Merging HD Video + Audio into ${outExt.toUpperCase()}...`);
+  const mergeDetail = `Merging HD Video + Audio into ${outExt.toUpperCase()}...`;
+  options.onProgress?.({
+    percent: 95,
+    loaded: vLoaded + aLoaded,
+    total: vLoaded + aLoaded,
+    speedBps: 0,
+    etaSec: 1,
+    detail: mergeDetail,
+  });
+  options.onStatus(`🔧 ${mergeDetail}`);
   try {
     await ffmpeg.writeFile(vFile, videoBytes);
     await ffmpeg.writeFile(aFile, audioBytes);
@@ -299,18 +362,49 @@ export async function downloadAudioInBrowser(options: {
   audioProxyUrl: string;
   title: string;
   onStatus: (msg: string) => void;
+  onProgress?: (info: BrowserMuxProgress) => void;
 }): Promise<BrowserMuxResult> {
   const safeName = sanitizeBaseFilename(options.title);
+  const startMs = Date.now();
+  options.onProgress?.({
+    percent: 5,
+    loaded: 0,
+    total: 0,
+    speedBps: 0,
+    etaSec: 0,
+    detail: 'Downloading high-quality audio...',
+  });
   options.onStatus('⚡ Downloading high-quality audio...');
+  let highestPct = 5;
   const audioBytes = await fetchStreamBytes(options.audioProxyUrl, undefined, (loaded, total) => {
-    if (total > 0) {
-      const pct = Math.min(99, Math.round((loaded / total) * 100));
-      options.onStatus(`⚡ Downloading audio (${pct}% • ${formatMb(loaded)})...`);
-    }
+    const elapsedSec = Math.max(0.4, (Date.now() - startMs) / 1000);
+    const speedBps = loaded / elapsedSec;
+    const speedMbps = (speedBps / (1024 * 1024)).toFixed(1);
+    const rawPct = total > 0 ? Math.min(85, Math.max(5, Math.round((loaded / total) * 85))) : 25;
+    highestPct = Math.max(highestPct, rawPct);
+    const etaSec = speedBps > 0 && total > loaded ? Math.max(1, Math.round((total - loaded) / speedBps)) : 0;
+    const detail = `Downloading audio (${formatMb(loaded)}${total > 0 ? ` / ${formatMb(total)}` : ''} • ${speedMbps} MB/s)`;
+    options.onProgress?.({
+      percent: highestPct,
+      loaded,
+      total,
+      speedBps,
+      etaSec,
+      detail,
+    });
+    options.onStatus(`⚡ ${highestPct}% — ${detail}`);
   });
 
   try {
     const ffmpeg = await getBrowserFFmpeg(options.onStatus);
+    options.onProgress?.({
+      percent: 92,
+      loaded: audioBytes.byteLength,
+      total: audioBytes.byteLength,
+      speedBps: 0,
+      etaSec: 2,
+      detail: 'Converting audio to MP3...',
+    });
     options.onStatus('🔧 Converting audio to MP3...');
     await ffmpeg.writeFile('a_in.m4a', audioBytes);
     const exitCode = await ffmpeg.exec([

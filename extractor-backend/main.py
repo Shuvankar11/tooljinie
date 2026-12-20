@@ -1161,9 +1161,11 @@ def _rank_healthy_mirrors(
 
     results = []
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(len(unique_urls), 4 if proxy_url else 6))
-    futs = [ex.submit(_probe_mirror_range, u, 4.5, proxy_url, errors_out) for u in unique_urls]
+    probe_timeout = 6.5 if proxy_url else 4.5
+    wait_timeout = 8.0 if proxy_url else 5.5
+    futs = [ex.submit(_probe_mirror_range, u, probe_timeout, proxy_url, errors_out) for u in unique_urls]
     try:
-        for f in concurrent.futures.as_completed(futs, timeout=5.5):
+        for f in concurrent.futures.as_completed(futs, timeout=wait_timeout):
             u, sz, sr, latency = f.result()
             if u:
                 results.append((latency, u, sz, sr))
@@ -1785,7 +1787,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.18.1",
+        "version": "2.18.2",
         "cookies_detected": bool(cookie_file),
         "proxy_configured": bool(get_configured_proxy()),
         "warp_proxy_listening": is_warp_proxy_listening(),

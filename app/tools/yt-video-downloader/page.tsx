@@ -202,7 +202,61 @@ export default function YtVideoDownloaderPage() {
         return true;
       };
 
-      // Primary Path: Async fast-merge job with real-time % & MB progress bar -> FileResponse with EXACT Content-Length
+      // Primary Path for companion streams: instant browser-direct download + FFmpeg.wasm merge
+      // Starts in <0.5s at full user broadband speed (zero cloud 403/wait, exact MP4 Blob size, +faststart).
+      const canUseBrowserDirect =
+        engineMode !== 'local-python' &&
+        Boolean(matchedFormat?.proxy_url) &&
+        Boolean(matchedFormat?.proxy_url?.includes('chocolatemoo53.com'));
+
+      if (canUseBrowserDirect && matchedFormat?.proxy_url) {
+        try {
+          setPrepareProgress({
+            percent: 5,
+            detail: isAudio ? 'Starting audio download...' : `Starting ${label || quality} download...`,
+          });
+          const muxed = isAudio
+            ? await downloadAudioInBrowser({
+                audioProxyUrl: matchedFormat.proxy_url,
+                title: extractedData?.title || 'YouTube Audio',
+                onStatus: setDownloadStatusMsg,
+                onProgress: (info) =>
+                  setPrepareProgress({ percent: info.percent, detail: info.detail }),
+              })
+            : await muxVideoAndAudioInBrowser({
+                videoProxyUrl: matchedFormat.proxy_url,
+                audioProxyUrl:
+                  extractedData?.audio_proxy_url ||
+                  extractedData?.formats.find((f) => !f.has_video && f.has_audio)?.proxy_url,
+                audioWebmProxyUrl: extractedData?.audio_webm_proxy_url,
+                videoExt: matchedFormat.ext,
+                videoSizeApprox: matchedFormat.filesize_approx,
+                title: extractedData?.title || 'YouTube Video',
+                isProgressive: matchedFormat.is_progressive,
+                onStatus: setDownloadStatusMsg,
+                onProgress: (info) =>
+                  setPrepareProgress({ percent: info.percent, detail: info.detail }),
+              });
+
+          const sizeLabel = formatBytes(muxed.size);
+          setPrepareProgress({
+            percent: 100,
+            detail: `Ready (${sizeLabel})! Download started in Chrome.`,
+          });
+          setDownloadStatusMsg(`✓ Ready (${sizeLabel})! Chrome download started.`);
+          triggerBrowserDownload(muxed.blobUrl, muxed.filename);
+          setTimeout(() => URL.revokeObjectURL(muxed.blobUrl), 15000);
+          setTimeout(() => {
+            setDownloadStatusMsg(null);
+            setPrepareProgress(null);
+          }, 7000);
+          return;
+        } catch (browserMuxErr) {
+          console.warn('Direct browser mux unavailable, seamlessly using cloud cache:', browserMuxErr);
+        }
+      }
+
+      // Backup Path (and Primary for local-python / oversized files): Cloud async fast-merge -> FileResponse with EXACT Content-Length
       const reqBody = JSON.stringify({
         url: url.trim(),
         quality,
@@ -220,7 +274,7 @@ export default function YtVideoDownloaderPage() {
         percent: 5,
         detail: isAudio
           ? 'Preparing high-quality MP3...'
-          : `Starting fast ${label || quality} merge...`,
+          : `Preparing ${label || quality} via cloud engine...`,
       });
 
       const finishCachedDownload = (data: {
@@ -331,46 +385,12 @@ export default function YtVideoDownloaderPage() {
             return;
           }
         } catch (prepareErr) {
-          console.warn('Cloud prepare-download failed, trying browser mux fallback:', prepareErr);
+          console.warn('Cloud prepare-download failed, trying stream-mux fallback:', prepareErr);
         }
       }
       setPrepareProgress(null);
 
-      // Fallback 1: In-browser FFmpeg muxing (exact Blob size, zero cloud dependency)
-      if (engineMode !== 'local-python' && matchedFormat?.proxy_url) {
-        try {
-          const muxed = isAudio
-            ? await downloadAudioInBrowser({
-                audioProxyUrl: matchedFormat.proxy_url,
-                title: extractedData?.title || 'YouTube Audio',
-                onStatus: setDownloadStatusMsg,
-              })
-            : await muxVideoAndAudioInBrowser({
-                videoProxyUrl: matchedFormat.proxy_url,
-                audioProxyUrl:
-                  extractedData?.audio_proxy_url ||
-                  extractedData?.formats.find((f) => !f.has_video && f.has_audio)?.proxy_url,
-                audioWebmProxyUrl: extractedData?.audio_webm_proxy_url,
-                videoExt: matchedFormat.ext,
-                videoSizeApprox: matchedFormat.filesize_approx,
-                title: extractedData?.title || 'YouTube Video',
-                isProgressive: matchedFormat.is_progressive,
-                onStatus: setDownloadStatusMsg,
-              });
-
-          setDownloadStatusMsg(
-            `✓ Ready (${formatBytes(muxed.size)})! Chrome download started.`
-          );
-          triggerBrowserDownload(muxed.blobUrl, muxed.filename);
-          setTimeout(() => URL.revokeObjectURL(muxed.blobUrl), 15000);
-          setTimeout(() => setDownloadStatusMsg(null), 7000);
-          return;
-        } catch (browserMuxErr) {
-          console.warn('In-browser muxing failed, falling back to stream-mux:', browserMuxErr);
-        }
-      }
-
-      // Fallback 2: Live stream-mux or direct progressive link
+      // Final Fallback: Live stream-mux or direct progressive link
       if (engineMode !== 'local-python' && extractedData?.videoId && matchedFormat?.proxy_url && (isAudio || vItag)) {
         const streamMode = isAudio ? 'mp3' : 'mp4';
         const params = new URLSearchParams({
