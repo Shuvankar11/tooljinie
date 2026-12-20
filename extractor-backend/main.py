@@ -1160,12 +1160,21 @@ def _rank_healthy_mirrors(
         return ([u] if u else unique_urls, sz, sr)
 
     results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(unique_urls), 4 if proxy_url else 6)) as ex:
-        futs = [ex.submit(_probe_mirror_range, u, 5.5 if proxy_url else 4.5, proxy_url, errors_out) for u in unique_urls]
-        for f in concurrent.futures.as_completed(futs):
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(len(unique_urls), 4 if proxy_url else 6))
+    futs = [ex.submit(_probe_mirror_range, u, 4.5, proxy_url, errors_out) for u in unique_urls]
+    try:
+        for f in concurrent.futures.as_completed(futs, timeout=5.5):
             u, sz, sr, latency = f.result()
             if u:
                 results.append((latency, u, sz, sr))
+                # Stop waiting for dead/slow mirrors once we have 3+ fast confirmed mirrors
+                if len(results) >= 3 and any(r[2] > 0 for r in results):
+                    break
+    except concurrent.futures.TimeoutError:
+        pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
     if not results:
         return ([], 0, False)
     results.sort(key=lambda x: x[0])
@@ -1597,13 +1606,12 @@ def _download_with_invidious_proxy_fallback(
 
     if itag and re.fullmatch(r"[\w-]{11}", video_id):
         hosts = [
-            *( [issuer] if issuer else [] ),
+            *([issuer] if issuer else []),
             "yt-comp4.chocolatemoo53.com",
             "yt-comp6.chocolatemoo53.com",
             "yt-comp1.chocolatemoo53.com",
             "yt-comp3.chocolatemoo53.com",
             "yt-comp5.chocolatemoo53.com",
-            "yt-comp2.chocolatemoo53.com",
         ]
         proxy_candidates = [
             f"https://{h}/companion/latest_version?id={video_id}&itag={itag}&local=true"
@@ -1681,13 +1689,48 @@ def mux_direct_streams(
             return {"file_path": final_mp4, "title": title, "ext": "mp4", "size": os.path.getsize(final_mp4), "from_cache": True}
 
         if is_allowed_googlevideo_url(audio_stream_url) and audio_stream_url != video_stream_url:
+            combo_lock = threading.Lock()
+            combo = {"v_done": 0, "v_total": 0, "a_done": 0, "a_total": 0, "v_spd": 0.0, "a_spd": 0.0}
+
+            def emit_combo() -> None:
+                done = combo["v_done"] + combo["a_done"]
+                total = combo["v_total"] + combo["a_total"]
+                spd = combo["v_spd"] + combo["a_spd"]
+                if combo["v_total"] > 0 and combo["a_total"] > 0:
+                    pct = min(88, max(8, int((done / total) * 85)))
+                elif total > 0:
+                    pct = min(82, max(8, int((done / total) * 76)))
+                else:
+                    pct = 25
+                _update_job(
+                    job_id,
+                    percent=pct,
+                    stage="downloading",
+                    downloaded_bytes=done,
+                    total_bytes=total,
+                    speed_bps=round(spd),
+                    detail="Downloading HD video + audio...",
+                )
+
             def on_vid(done: int, total: int, speed_bps: float = 0.0) -> None:
-                pct = min(85, max(8, int((done / total) * 82))) if total > 0 else 35
-                _update_job(job_id, percent=pct, stage="downloading", downloaded_bytes=done, total_bytes=total, speed_bps=round(speed_bps), detail="Downloading HD video + audio...")
+                with combo_lock:
+                    combo["v_done"] = done
+                    if total > 0:
+                        combo["v_total"] = total
+                    combo["v_spd"] = speed_bps
+                    emit_combo()
+
+            def on_aud_combo(done: int, total: int, speed_bps: float = 0.0) -> None:
+                with combo_lock:
+                    combo["a_done"] = done
+                    if total > 0:
+                        combo["a_total"] = total
+                    combo["a_spd"] = speed_bps
+                    emit_combo()
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
                 fv = ex.submit(_download_with_invidious_proxy_fallback, video_stream_url, tmp_video, media_id, on_vid)
-                fa = ex.submit(_download_with_invidious_proxy_fallback, audio_stream_url, tmp_audio, media_id, None)
+                fa = ex.submit(_download_with_invidious_proxy_fallback, audio_stream_url, tmp_audio, media_id, on_aud_combo)
                 fv.result()
                 fa.result()
             _update_job(job_id, percent=92, stage="merging", detail="Merging Video + Audio (+faststart MP4)...")
@@ -1742,7 +1785,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.18.0",
+        "version": "2.18.1",
         "cookies_detected": bool(cookie_file),
         "proxy_configured": bool(get_configured_proxy()),
         "warp_proxy_listening": is_warp_proxy_listening(),
@@ -1975,7 +2018,6 @@ def stream_mux_direct(
         "yt-comp1.chocolatemoo53.com",
         "yt-comp3.chocolatemoo53.com",
         "yt-comp5.chocolatemoo53.com",
-        "yt-comp2.chocolatemoo53.com",
     ]
 
     proc = None
