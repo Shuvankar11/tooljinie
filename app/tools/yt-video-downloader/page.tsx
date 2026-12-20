@@ -83,6 +83,10 @@ export default function YtVideoDownloaderPage() {
     percent: number;
     detail: string;
   } | null>(null);
+  const [instantStreamAction, setInstantStreamAction] = useState<{
+    href: string;
+    filename: string;
+  } | null>(null);
   const [cloudAwake, setCloudAwake] = useState<boolean>(false);
 
   const cloudExtractUrl = CLOUD_EXTRACT_URL;
@@ -124,6 +128,7 @@ export default function YtVideoDownloaderPage() {
     const key = formatId || quality;
     setDownloadingKey(key);
     setErrorMessage(null);
+    setInstantStreamAction(null);
     setDownloadStatusMsg(
       quality === 'audio'
         ? '⚡ Extracting & preparing high-quality audio...'
@@ -189,6 +194,26 @@ export default function YtVideoDownloaderPage() {
         : extractedData?.audio_proxy_url ||
           extractedData?.formats.find((f) => !f.has_video && f.has_audio)?.proxy_url;
       const aItag = extractItagFromUrl(rawAudioProxy || audioStreamUrl) || '140';
+      const streamMode = isAudio ? 'mp3' : 'mp4';
+      const instantStreamHref =
+        engineMode !== 'local-python' && extractedData?.videoId && matchedFormat?.proxy_url && (isAudio || vItag)
+          ? (() => {
+              const p = new URLSearchParams({
+                video_id: extractedData.videoId,
+                a_itag: aItag,
+                mode: streamMode,
+                title: extractedData.title || 'video',
+              });
+              if (!isAudio && vItag) p.set('v_itag', vItag);
+              return `${cloudApiBase}/api/stream-mux?${p.toString()}`;
+            })()
+          : null;
+      if (instantStreamHref) {
+        setInstantStreamAction({
+          href: instantStreamHref,
+          filename: `${(extractedData?.title || 'video').slice(0, 60)}.${streamMode}`,
+        });
+      }
 
       const openDirectStreamFallback = (): boolean => {
         const directUrl =
@@ -239,6 +264,7 @@ export default function YtVideoDownloaderPage() {
               });
 
           const sizeLabel = formatBytes(muxed.size);
+          setInstantStreamAction(null);
           setPrepareProgress({
             percent: 100,
             detail: `Ready (${sizeLabel})! Download started in Chrome.`,
@@ -283,6 +309,7 @@ export default function YtVideoDownloaderPage() {
         filename?: string;
       }) => {
         const sizeText = formatBytes(data.size);
+        setInstantStreamAction(null);
         setPrepareProgress({
           percent: 100,
           detail: `Ready (${sizeText || 'MP4'})! Download started in Chrome.`,
@@ -413,6 +440,7 @@ export default function YtVideoDownloaderPage() {
       const msg = err instanceof Error ? err.message : 'Download failed.';
       setDownloadStatusMsg(null);
       setPrepareProgress(null);
+      setInstantStreamAction(null);
       setErrorMessage(msg);
     } finally {
       setTimeout(() => setDownloadingKey(null), 800);
@@ -776,6 +804,22 @@ export default function YtVideoDownloaderPage() {
                     className="h-full bg-emerald-600 transition-all duration-300 rounded-full"
                     style={{ width: `${prepareProgress.percent}%` }}
                   />
+                </div>
+              )}
+              {instantStreamAction && prepareProgress && prepareProgress.percent < 95 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-emerald-900/80 dark:text-emerald-200/80">
+                  <span>Exact file size preparing at multi-mirror speed...</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerBrowserDownload(instantStreamAction.href, instantStreamAction.filename);
+                      setInstantStreamAction(null);
+                      setDownloadStatusMsg('✓ Instant live download started in your Chrome Downloads bar!');
+                    }}
+                    className="font-bold text-emerald-700 dark:text-emerald-300 underline hover:opacity-80 cursor-pointer"
+                  >
+                    Start immediately in Chrome →
+                  </button>
                 </div>
               )}
             </div>

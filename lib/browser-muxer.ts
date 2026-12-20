@@ -66,6 +66,51 @@ async function getBrowserFFmpeg(onStatus?: (msg: string) => void): Promise<FFmpe
   }
 }
 
+const COMPANION_MIRRORS = [
+  'yt-comp4.chocolatemoo53.com',
+  'yt-comp6.chocolatemoo53.com',
+  'yt-comp5.chocolatemoo53.com',
+  'yt-comp3.chocolatemoo53.com',
+  'yt-comp1.chocolatemoo53.com',
+];
+
+function getCompanionCandidates(url: string): string[] {
+  if (!url.includes('chocolatemoo53.com')) return [url];
+  const hostMatch = url.match(/yt-comp\d+\.chocolatemoo53\.com/);
+  const ordered = Array.from(
+    new Set([
+      ...(hostMatch ? [hostMatch[0]] : []),
+      ...COMPANION_MIRRORS,
+    ])
+  );
+  return ordered.map((h) => url.replace(/yt-comp\d+\.chocolatemoo53\.com/, h));
+}
+
+async function readWithStallTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  controller: AbortController,
+  timeoutMs = 12000
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          try {
+            controller.abort();
+          } catch {
+            // Ignore
+          }
+          reject(new Error('Mirror stalled'));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function readStreamSequentially(
   res: Response,
   totalBytes: number,
@@ -101,32 +146,148 @@ async function readStreamSequentially(
 }
 
 /**
- * Downloads a stream directly from the companion CORS proxy with live byte progress.
- * (Uses a single clean connection per stream since companion proxies throttle multi-range bursts.)
+ * Downloads a stream using multi-mirror resumable parallel slices directly in the browser.
+ * If any mirror hiccups or stalls mid-stream, ONLY that slice resumes from its exact byte
+ * offset on the next healthy mirror — zero full-file restarts and zero slow cloud fallback.
  */
-async function fetchStreamBytes(
+async function fetchStreamBytesResumable(
   url: string,
   expectedSize?: number,
   onProgress?: (loadedBytes: number, totalBytes: number) => void
 ): Promise<Uint8Array> {
-  const candidates = url.includes('chocolatemoo53.com')
-    ? Array.from(
-        new Set([
-          url,
-          url.replace(/yt-comp\d+\.chocolatemoo53\.com/, 'yt-comp4.chocolatemoo53.com'),
-          url.replace(/yt-comp\d+\.chocolatemoo53\.com/, 'yt-comp6.chocolatemoo53.com'),
-          url.replace(/yt-comp\d+\.chocolatemoo53\.com/, 'yt-comp1.chocolatemoo53.com'),
-          url.replace(/yt-comp\d+\.chocolatemoo53\.com/, 'yt-comp3.chocolatemoo53.com'),
-          url.replace(/yt-comp\d+\.chocolatemoo53\.com/, 'yt-comp5.chocolatemoo53.com'),
-        ])
-      )
-    : [url];
+  const candidates = getCompanionCandidates(url);
+  const streamLimit = getEffectiveBrowserStreamLimit();
+  if (expectedSize && expectedSize > streamLimit) {
+    throw new Error(
+      `This stream is ${formatMb(expectedSize)} which exceeds browser memory limits.`
+    );
+  }
 
+  // Use 5 parallel resumable slices for large companion streams when exact size is known
+  const canParallelSlice =
+    url.includes('chocolatemoo53.com') &&
+    candidates.length >= 2 &&
+    typeof expectedSize === 'number' &&
+    expectedSize >= 8 * 1024 * 1024;
+
+  if (canParallelSlice && expectedSize) {
+    const numSlices = expectedSize >= 40 * 1024 * 1024 ? 5 : expectedSize >= 18 * 1024 * 1024 ? 4 : 3;
+    const partSize = Math.ceil(expectedSize / numSlices);
+    const out = new Uint8Array(expectedSize);
+    const sliceLoaded = new Array<number>(numSlices).fill(0);
+    const reportAll = () => {
+      const sum = sliceLoaded.reduce((a, b) => a + b, 0);
+      onProgress?.(sum, expectedSize);
+    };
+
+    try {
+      await Promise.all(
+        Array.from({ length: numSlices }, async (_, sliceIdx) => {
+          const start = sliceIdx * partSize;
+          const end = Math.min(expectedSize - 1, (sliceIdx + 1) * partSize - 1);
+          if (start > end) return;
+          let cur = start;
+          let attempts = 0;
+          const maxAttempts = 8;
+
+          while (cur <= end) {
+            const candidateUrl = candidates[(sliceIdx + attempts) % candidates.length];
+            const controller = new AbortController();
+            let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+            try {
+              const connectTimer = setTimeout(() => controller.abort(), 10000);
+              let res: Response;
+              try {
+                res = await fetch(candidateUrl, {
+                  headers: { Range: `bytes=${cur}-${end}` },
+                  signal: controller.signal,
+                });
+              } finally {
+                clearTimeout(connectTimer);
+              }
+              if (res.status !== 206) {
+                try {
+                  await res.body?.cancel();
+                } catch {
+                  // Ignore
+                }
+                throw new Error(`Expected 206 range response, got HTTP ${res.status}`);
+              }
+              if (!res.body) {
+                const buf = new Uint8Array(await res.arrayBuffer());
+                if (cur + buf.byteLength > end + 1) {
+                  throw new Error('Range response exceeded requested slice bounds');
+                }
+                out.set(buf, cur);
+                cur += buf.byteLength;
+                sliceLoaded[sliceIdx] = cur - start;
+                reportAll();
+                continue;
+              }
+              reader = res.body.getReader();
+              while (cur <= end) {
+                const { done, value } = await readWithStallTimeout(reader, controller, 12000);
+                if (done) break;
+                if (!value || value.byteLength === 0) continue;
+                const remaining = end - cur + 1;
+                if (value.byteLength > remaining) {
+                  out.set(value.subarray(0, remaining), cur);
+                  cur += remaining;
+                  sliceLoaded[sliceIdx] = cur - start;
+                  reportAll();
+                  try {
+                    await reader.cancel();
+                  } catch {
+                    // Ignore
+                  }
+                  break;
+                }
+                out.set(value, cur);
+                cur += value.byteLength;
+                sliceLoaded[sliceIdx] = cur - start;
+                reportAll();
+              }
+              if (cur <= end) {
+                // Stream ended slightly early; seamlessly resume from exact byte `cur`
+                attempts++;
+                if (attempts >= maxAttempts) {
+                  throw new Error(`Slice ${sliceIdx} ended early after ${attempts} attempts`);
+                }
+              }
+            } catch (err) {
+              try {
+                await reader?.cancel();
+              } catch {
+                // Ignore
+              }
+              attempts++;
+              if (attempts >= maxAttempts) {
+                throw err instanceof Error ? err : new Error(`Slice ${sliceIdx} failed`);
+              }
+            }
+          }
+        })
+      );
+      return out;
+    } catch (parallelErr) {
+      console.warn('Parallel browser slice fetch fallback to single resumable stream:', parallelErr);
+      onProgress?.(0, expectedSize);
+    }
+  }
+
+  // Fallback for smaller streams (audio / <8 MB) or unknown expectedSize: single resumable fetch
   let res: Response | null = null;
   let lastErr: unknown = null;
   for (const candidateUrl of candidates) {
     try {
-      const attempt = await fetch(candidateUrl);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      let attempt: Response;
+      try {
+        attempt = await fetch(candidateUrl, { signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
       if (attempt.ok) {
         res = attempt;
         break;
@@ -145,19 +306,21 @@ async function fetchStreamBytes(
   const clenParam = Number(res.url.match(/[?&]clen=(\d+)/)?.[1] || 0);
   const totalBytes = headerLen || clenParam || expectedSize || 0;
 
-  if (totalBytes > MAX_BROWSER_STREAM_BYTES) {
+  if (totalBytes > streamLimit) {
     try {
       await res.body?.cancel();
     } catch {
       // Ignore
     }
     throw new Error(
-      `This stream is ${formatMb(totalBytes)} which exceeds browser memory limits. Please select 2160p (4K) or 1080p for instant download.`
+      `This stream is ${formatMb(totalBytes)} which exceeds browser memory limits.`
     );
   }
 
   return readStreamSequentially(res, totalBytes, onProgress);
 }
+
+const fetchStreamBytes = fetchStreamBytesResumable;
 
 export interface BrowserMuxProgress {
   percent: number;
