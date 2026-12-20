@@ -1444,10 +1444,14 @@ def _extract_issuer_host(stream_url: Optional[str]) -> Optional[str]:
     if not stream_url:
         return None
     try:
-        qs = urllib.parse.parse_qs(urllib.parse.urlparse(stream_url).query)
+        parsed = urllib.parse.urlparse(stream_url)
+        qs = urllib.parse.parse_qs(parsed.query)
         issuer = (qs.get("issuer") or [None])[0]
-        if issuer and issuer.endswith(".chocolatemoo53.com"):
-            return issuer
+        if issuer and re.fullmatch(r"yt-comp\d+\.chocolatemoo53\.com", issuer.lower()):
+            return issuer.lower()
+        host = (parsed.hostname or "").lower()
+        if re.fullmatch(r"yt-comp\d+\.chocolatemoo53\.com", host):
+            return host
     except Exception:
         pass
     return None
@@ -1610,6 +1614,7 @@ def _download_with_invidious_proxy_fallback(
         hosts = [
             *([issuer] if issuer else []),
             "yt-comp4.chocolatemoo53.com",
+            "yt-comp2.chocolatemoo53.com",
             "yt-comp6.chocolatemoo53.com",
             "yt-comp1.chocolatemoo53.com",
             "yt-comp3.chocolatemoo53.com",
@@ -1787,7 +1792,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.18.2",
+        "version": "2.21.0",
         "cookies_detected": bool(cookie_file),
         "proxy_configured": bool(get_configured_proxy()),
         "warp_proxy_listening": is_warp_proxy_listening(),
@@ -1987,6 +1992,7 @@ def stream_mux_direct(
     a_itag: str = "140",
     mode: str = "mp4",
     title: str = "video",
+    host: Optional[str] = None,
 ):
     """
     Streams live FFmpeg-muxed HD Video + Audio (or MP3 Audio) directly to Chrome's
@@ -2013,23 +2019,36 @@ def stream_mux_direct(
             raise HTTPException(status_code=400, detail="Invalid video itag.")
         clean_v_itag = v_itag.strip()
 
+    clean_host = (host or "").strip().lower()
+    preferred_host = (
+        [clean_host]
+        if re.fullmatch(r"yt-comp\d+\.chocolatemoo53\.com", clean_host)
+        else []
+    )
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-    hosts = [
-        "yt-comp4.chocolatemoo53.com",
-        "yt-comp6.chocolatemoo53.com",
-        "yt-comp1.chocolatemoo53.com",
-        "yt-comp3.chocolatemoo53.com",
-        "yt-comp5.chocolatemoo53.com",
-    ]
+    hosts = list(
+        dict.fromkeys([
+            *preferred_host,
+            "yt-comp4.chocolatemoo53.com",
+            "yt-comp2.chocolatemoo53.com",
+            "yt-comp6.chocolatemoo53.com",
+            "yt-comp1.chocolatemoo53.com",
+            "yt-comp3.chocolatemoo53.com",
+            "yt-comp5.chocolatemoo53.com",
+        ])
+    )
 
     proc = None
     first_chunk = b""
     last_stderr = ""
 
-    for proxy_url in get_proxy_candidates():
+    proxy_list = get_proxy_candidates()
+    # Avoid guaranteed AWS 403 fallback noise when a healthy WARP/configured proxy is present
+    active_proxies = [p for p in proxy_list if p] or [None]
+    for proxy_url in active_proxies:
         proxy_args = ["-http_proxy", proxy_url] if proxy_url else []
-        for host in hosts:
-            a_url = f"https://{host}/companion/latest_version?id={clean_vid}&itag={clean_a_itag}&local=true"
+        for comp_host in hosts:
+            a_url = f"https://{comp_host}/companion/latest_version?id={clean_vid}&itag={clean_a_itag}&local=true"
             if clean_mode == "mp3":
                 cmd = [
                     "ffmpeg", "-loglevel", "error",
@@ -2037,7 +2056,7 @@ def stream_mux_direct(
                     "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", "pipe:1",
                 ]
             else:
-                v_url = f"https://{host}/companion/latest_version?id={clean_vid}&itag={clean_v_itag}&local=true"
+                v_url = f"https://{comp_host}/companion/latest_version?id={clean_vid}&itag={clean_v_itag}&local=true"
                 fmt_flags = (
                     ["-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof"]
                     if clean_mode == "mp4"

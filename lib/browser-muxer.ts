@@ -68,6 +68,7 @@ async function getBrowserFFmpeg(onStatus?: (msg: string) => void): Promise<FFmpe
 
 const COMPANION_MIRRORS = [
   'yt-comp4.chocolatemoo53.com',
+  'yt-comp2.chocolatemoo53.com',
   'yt-comp6.chocolatemoo53.com',
   'yt-comp5.chocolatemoo53.com',
   'yt-comp3.chocolatemoo53.com',
@@ -175,6 +176,7 @@ async function fetchStreamBytesResumable(
     const partSize = Math.ceil(expectedSize / numSlices);
     const out = new Uint8Array(expectedSize);
     const sliceLoaded = new Array<number>(numSlices).fill(0);
+    const deadUrls = new Set<string>();
     const reportAll = () => {
       const sum = sliceLoaded.reduce((a, b) => a + b, 0);
       onProgress?.(sum, expectedSize);
@@ -188,10 +190,12 @@ async function fetchStreamBytesResumable(
           if (start > end) return;
           let cur = start;
           let attempts = 0;
-          const maxAttempts = 8;
+          const maxAttempts = 10;
 
           while (cur <= end) {
-            const candidateUrl = candidates[(sliceIdx + attempts) % candidates.length];
+            const liveCandidates = candidates.filter((c) => !deadUrls.has(c));
+            const pool = liveCandidates.length > 0 ? liveCandidates : candidates;
+            const candidateUrl = pool[(sliceIdx + attempts) % pool.length];
             const controller = new AbortController();
             let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
             try {
@@ -206,6 +210,9 @@ async function fetchStreamBytesResumable(
                 clearTimeout(connectTimer);
               }
               if (res.status !== 206) {
+                if (res.status === 403 || res.status === 404 || res.status >= 500) {
+                  deadUrls.add(candidateUrl);
+                }
                 try {
                   await res.body?.cancel();
                 } catch {

@@ -194,6 +194,10 @@ export default function YtVideoDownloaderPage() {
         : extractedData?.audio_proxy_url ||
           extractedData?.formats.find((f) => !f.has_video && f.has_audio)?.proxy_url;
       const aItag = extractItagFromUrl(rawAudioProxy || audioStreamUrl) || '140';
+      const companionHost =
+        (matchedFormat?.proxy_url || rawAudioProxy || '').match(
+          /https?:\/\/(yt-comp\d+\.chocolatemoo53\.com)/i
+        )?.[1] || '';
       const streamMode = isAudio ? 'mp3' : 'mp4';
       const instantStreamHref =
         engineMode !== 'local-python' && extractedData?.videoId && matchedFormat?.proxy_url && (isAudio || vItag)
@@ -205,6 +209,7 @@ export default function YtVideoDownloaderPage() {
                 title: extractedData.title || 'video',
               });
               if (!isAudio && vItag) p.set('v_itag', vItag);
+              if (companionHost) p.set('host', companionHost);
               return `${cloudApiBase}/api/stream-mux?${p.toString()}`;
             })()
           : null;
@@ -427,6 +432,7 @@ export default function YtVideoDownloaderPage() {
           title: extractedData.title || 'video',
         });
         if (!isAudio && vItag) params.set('v_itag', vItag);
+        if (companionHost) params.set('host', companionHost);
         const streamMuxUrl = `${cloudApiBase}/api/stream-mux?${params.toString()}`;
         setDownloadStatusMsg('✓ Fallback stream download started in Chrome.');
         triggerBrowserDownload(streamMuxUrl, `${(extractedData.title || 'video').slice(0, 60)}.${streamMode}`);
