@@ -1,0 +1,44 @@
+rules_version = '2';
+
+// Deploy these rules in Firebase Console -> Firestore Database -> Rules
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{userId} {
+      // Users can ONLY read and manage their own profile document
+      allow read, delete: if request.auth != null && request.auth.uid == userId;
+
+      allow create, update: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly([
+          'fullName',
+          'age',
+          'email',
+          'avatarDataUrl',
+          'createdAt',
+          'updatedAt'
+        ])
+        && request.resource.data.fullName is string
+        && request.resource.data.fullName.size() >= 2
+        && request.resource.data.fullName.size() <= 80
+        && request.resource.data.age is int
+        && request.resource.data.age >= 13
+        && request.resource.data.age <= 120
+        && request.resource.data.email is string
+        && request.resource.data.email == request.auth.token.email
+        && (
+          !('avatarDataUrl' in request.resource.data)
+          || request.resource.data.avatarDataUrl == null
+          || (
+            request.resource.data.avatarDataUrl is string
+            && request.resource.data.avatarDataUrl.size() <= 60000
+            && request.resource.data.avatarDataUrl.matches('^data:image/jpeg;base64,.*')
+          )
+        );
+    }
+
+    // Deny everything else by default (fail-closed)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

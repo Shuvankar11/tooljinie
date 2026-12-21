@@ -26,6 +26,7 @@ from admin_security import (
     get_cookie_name,
     get_feature_flags_config,
     is_admin_configured,
+    is_admin_username_configured,
     is_https_request,
     is_tool_enabled,
     create_admin_session_token,
@@ -33,6 +34,7 @@ from admin_security import (
     update_feature_flags_config,
     verify_admin_csrf,
     verify_admin_password,
+    verify_admin_username,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -1792,7 +1794,7 @@ def read_root():
         "status": "online",
         "service": "ToolJinie Extractor API",
         "engine": "yt-dlp",
-        "version": "2.21.0",
+        "version": "2.22.0",
         "cookies_detected": bool(cookie_file),
         "proxy_configured": bool(get_configured_proxy()),
         "warp_proxy_listening": is_warp_proxy_listening(),
@@ -2736,6 +2738,7 @@ def generate_gemini_content(payload: GeminiRequest, request: Request):
 
 
 class AdminLoginRequest(BaseModel):
+    username: Optional[str] = None
     password: str
 
 
@@ -2760,11 +2763,13 @@ def get_admin_status(request: Request):
         return {
             "authenticated": False,
             "admin_configured": is_admin_configured(),
+            "username_required": is_admin_username_configured(),
             "github_sync_configured": github_sync,
         }
     return {
         "authenticated": True,
         "admin_configured": True,
+        "username_required": is_admin_username_configured(),
         "github_sync_configured": github_sync,
         "csrf_token": payload.get("csrf"),
         "config": get_feature_flags_config(),
@@ -2777,11 +2782,13 @@ def admin_login(payload: AdminLoginRequest, request: Request):
     if not is_admin_configured():
         raise HTTPException(
             status_code=503,
-            detail="Admin login is disabled until ADMIN_PASSWORD is configured in Render Environment Variables.",
+            detail="Administrator sign-in is not yet configured.",
         )
 
-    if not verify_admin_password(payload.password):
-        raise HTTPException(status_code=401, detail="Invalid administrator password.")
+    username_ok = verify_admin_username(payload.username)
+    password_ok = verify_admin_password(payload.password)
+    if not (username_ok and password_ok):
+        raise HTTPException(status_code=401, detail="Invalid credentials.")
 
     token, csrf_token = create_admin_session_token(ttl_seconds=7200)
     https_mode = is_https_request(request)

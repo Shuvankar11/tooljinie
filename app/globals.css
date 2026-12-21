@@ -5,60 +5,148 @@
 @layer base {
   html {
     scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
   }
 
   body {
-    @apply bg-slate-50 text-slate-900 dark:bg-[#0b0f19] dark:text-slate-100 antialiased;
+    @apply bg-slate-50 text-slate-900 dark:bg-[#0b0f19] dark:text-slate-100 antialiased overflow-x-hidden;
     min-height: 100vh;
   }
 }
 
 @layer components {
-  /* Ultra-Clean Modern SaaS Tool Card */
+  /* Modern polished tool card with smooth GPU lift */
   .tool-card {
-    @apply bg-white dark:bg-[#111827] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-5
-           shadow-[0_1px_3px_rgba(0,0,0,0.05)] hover:shadow-[0_10px_25px_-5px_rgba(37,99,235,0.12)]
-           hover:border-blue-300 dark:hover:border-blue-500/40
-           transition-all duration-200 cursor-pointer flex flex-col justify-between;
+    @apply bg-white dark:bg-[#111827] rounded-2xl border border-slate-200/80 dark:border-slate-800/90 p-5
+           shadow-[0_2px_10px_-3px_rgba(15,23,42,0.06)]
+           hover:shadow-[0_18px_36px_-14px_rgba(37,99,235,0.2)]
+           hover:border-blue-300/90 dark:hover:border-blue-500/40
+           hover:-translate-y-1 active:translate-y-0 active:scale-[0.99]
+           transition-all duration-300 ease-out cursor-pointer flex flex-col justify-between;
   }
 
-  /* Filter pill */
+  /* Category filter pills */
   .filter-pill {
-    @apply px-4 py-2 rounded-xl text-xs font-semibold transition-all duration-150 border;
+    @apply px-4 py-2 rounded-full text-xs font-semibold transition-all duration-200 border whitespace-nowrap flex-shrink-0 active:scale-95;
   }
   .filter-pill-active {
-    @apply bg-blue-600 text-white border-blue-600 shadow-sm shadow-blue-500/30;
+    @apply bg-blue-600 text-white border-blue-600 shadow-md shadow-blue-600/25;
   }
   .filter-pill-inactive {
-    @apply bg-white dark:bg-[#111827] text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800 
+    @apply bg-white dark:bg-[#111827] text-slate-600 dark:text-slate-400 border-slate-200/90 dark:border-slate-800
            hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white;
   }
 
-  /* Form Inputs */
+  /* Form inputs */
   .input-field {
-    @apply w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 
+    @apply w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700
            bg-white dark:bg-[#1e293b] text-slate-900 dark:text-white
-           focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600
-           placeholder-slate-400 dark:placeholder-slate-500 transition-all text-sm;
+           focus:outline-none focus:ring-4 focus:ring-blue-500/15 focus:border-blue-600
+           placeholder-slate-400 dark:placeholder-slate-500 transition-all duration-200 text-sm;
   }
 
   /* Buttons */
   .btn-primary {
     @apply px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl
-           transition-all duration-150 disabled:opacity-50 disabled:cursor-not-allowed
-           shadow-sm shadow-blue-500/25 active:scale-[0.98];
+           transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed
+           shadow-sm shadow-blue-600/25 hover:shadow-md hover:shadow-blue-600/30 active:scale-[0.98];
   }
 
   .btn-secondary {
-    @apply px-5 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 
+    @apply px-5 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700
            text-slate-700 dark:text-slate-200 font-semibold rounded-xl
-           border border-slate-200 dark:border-slate-700 transition-all duration-150 active:scale-[0.98];
+           border border-slate-200 dark:border-slate-700 transition-all duration-200 active:scale-[0.98];
   }
 
-  /* Calculation Results Card */
+  /* Calculation results card */
   .result-card {
-    @apply bg-gradient-to-br from-blue-50/90 to-indigo-50/60 dark:from-blue-950/40 dark:to-indigo-950/20 
+    @apply bg-gradient-to-br from-blue-50/90 to-indigo-50/60 dark:from-blue-950/40 dark:to-indigo-950/20
            border border-blue-100 dark:border-blue-900/50 rounded-2xl p-6 shadow-sm;
+  }
+}
+
+@layer utilities {
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+}
+
+/* Smooth GPU-accelerated motion primitives */
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes slideInLeft {
+  from {
+    transform: translate3d(-100%, 0, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes floatSlow {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(12px, -16px, 0) scale(1.04);
+  }
+}
+
+.animate-fade-up {
+  animation: fadeUp 0.48s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.28s ease-out both;
+}
+
+.animate-slide-in-left {
+  animation: slideInLeft 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-float-slow {
+  animation: floatSlow 10s ease-in-out infinite;
+}
+
+.animate-float-delayed {
+  animation: floatSlow 13s ease-in-out infinite reverse;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-up,
+  .animate-fade-in,
+  .animate-slide-in-left,
+  .animate-float-slow,
+  .animate-float-delayed {
+    animation: none !important;
+  }
+  .tool-card,
+  .btn-primary,
+  .btn-secondary,
+  .filter-pill {
+    transition: none !important;
   }
 }
 

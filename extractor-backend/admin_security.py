@@ -80,6 +80,23 @@ def is_admin_configured() -> bool:
     return bool(os.environ.get("ADMIN_PASSWORD", "") or os.environ.get("ADMIN_PASSWORD_HASH", ""))
 
 
+def is_admin_username_configured() -> bool:
+    return bool(os.environ.get("ADMIN_USERNAME", "").strip())
+
+
+def verify_admin_username(candidate: Optional[str]) -> bool:
+    expected = os.environ.get("ADMIN_USERNAME", "").strip()
+    if not expected:
+        # Backward-compatible when ADMIN_USERNAME has not been set yet
+        return True
+    if not candidate or len(candidate) > 128:
+        return False
+    return hmac.compare_digest(
+        candidate.strip().lower().encode("utf-8"),
+        expected.lower().encode("utf-8"),
+    )
+
+
 def verify_admin_password(candidate: str) -> bool:
     if not candidate or len(candidate) > 256:
         return False
