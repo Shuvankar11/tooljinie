@@ -163,61 +163,61 @@ export default function HomePage() {
 
       {/* Value Highlights Row */}
       <section
-        className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 animate-fade-up"
+        className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4 animate-fade-up"
         style={{ animationDelay: '90ms' }}
       >
-        <div className="bg-white/90 dark:bg-[#111827]/90 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs flex items-center gap-3 hover:border-blue-200 dark:hover:border-blue-800 transition-colors">
-          <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400 flex items-center justify-center flex-shrink-0">
-            <LayoutGrid className="w-5 h-5" />
+        <div className="bg-white/90 dark:bg-[#111827]/90 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-3.5 sm:p-5 shadow-xs flex items-center gap-2.5 sm:gap-3.5 hover:border-blue-200 dark:hover:border-blue-800 transition-colors">
+          <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-blue-50 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400 flex items-center justify-center flex-shrink-0">
+            <LayoutGrid className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
           <div className="min-w-0">
-            <div className="text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate">
+            <div className="text-[13px] sm:text-base font-bold text-slate-900 dark:text-white leading-tight">
               {activeTools.length}+ Tools
             </div>
-            <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate">
-              {Math.max(1, filterTabs.length - 1)} Useful Categories
+            <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
+              {Math.max(1, filterTabs.length - 1)} Categories
             </div>
           </div>
         </div>
 
-        <div className="bg-white/90 dark:bg-[#111827]/90 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs flex items-center gap-3 hover:border-emerald-200 dark:hover:border-emerald-800 transition-colors">
-          <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-400 flex items-center justify-center flex-shrink-0">
-            <ShieldCheck className="w-5 h-5" />
+        <div className="bg-white/90 dark:bg-[#111827]/90 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-3.5 sm:p-5 shadow-xs flex items-center gap-2.5 sm:gap-3.5 hover:border-emerald-200 dark:hover:border-emerald-800 transition-colors">
+          <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-emerald-50 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-400 flex items-center justify-center flex-shrink-0">
+            <ShieldCheck className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
           <div className="min-w-0">
-            <div className="text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate">
+            <div className="text-[13px] sm:text-base font-bold text-slate-900 dark:text-white leading-tight">
               Privacy First
             </div>
-            <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate">
+            <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
               Safe &amp; Secure
             </div>
           </div>
         </div>
 
-        <div className="bg-white/90 dark:bg-[#111827]/90 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs flex items-center gap-3 hover:border-purple-200 dark:hover:border-purple-800 transition-colors">
-          <div className="w-10 h-10 rounded-xl bg-purple-50 dark:bg-purple-900/40 text-purple-600 dark:text-purple-400 flex items-center justify-center flex-shrink-0">
-            <Zap className="w-5 h-5" />
+        <div className="bg-white/90 dark:bg-[#111827]/90 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-3.5 sm:p-5 shadow-xs flex items-center gap-2.5 sm:gap-3.5 hover:border-purple-200 dark:hover:border-purple-800 transition-colors">
+          <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-purple-50 dark:bg-purple-900/40 text-purple-600 dark:text-purple-400 flex items-center justify-center flex-shrink-0">
+            <Zap className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
           <div className="min-w-0">
-            <div className="text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate">
-              Instant Speed
+            <div className="text-[13px] sm:text-base font-bold text-slate-900 dark:text-white leading-tight">
+              Fast Speed
             </div>
-            <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate">
+            <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
               Quick Results
             </div>
           </div>
         </div>
 
-        <div className="bg-white/90 dark:bg-[#111827]/90 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-5 shadow-xs flex items-center gap-3 hover:border-amber-200 dark:hover:border-amber-800 transition-colors">
-          <div className="w-10 h-10 rounded-xl bg-amber-50 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400 flex items-center justify-center flex-shrink-0">
-            <Smartphone className="w-5 h-5" />
+        <div className="bg-white/90 dark:bg-[#111827]/90 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-3.5 sm:p-5 shadow-xs flex items-center gap-2.5 sm:gap-3.5 hover:border-amber-200 dark:hover:border-amber-800 transition-colors">
+          <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-amber-50 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400 flex items-center justify-center flex-shrink-0">
+            <Smartphone className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
           <div className="min-w-0">
-            <div className="text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate">
+            <div className="text-[13px] sm:text-base font-bold text-slate-900 dark:text-white leading-tight">
               Mobile Ready
             </div>
-            <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate">
-              Phone &amp; Desktop
+            <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
+              All Devices
             </div>
           </div>
         </div>

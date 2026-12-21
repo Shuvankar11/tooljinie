@@ -133,14 +133,11 @@ export default function SignUpPage() {
                     className="w-full h-full object-cover"
                   />
                 ) : (
-                  <div className="flex flex-col items-center gap-1 text-blue-600 dark:text-blue-400">
+                  <div className="flex items-center justify-center text-blue-600 dark:text-blue-400">
                     {initials ? (
                       <span className="text-2xl font-extrabold">{initials}</span>
                     ) : (
-                      <Camera className="w-7 h-7" />
-                    )}
-                    {!initials && (
-                      <span className="text-[10px] font-semibold">Add photo</span>
+                      <User className="w-9 h-9" />
                     )}
                   </div>
                 )}
